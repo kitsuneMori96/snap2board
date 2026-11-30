@@ -45,6 +45,28 @@ internal static class ClipboardHistory
         }
     }
 
+    /// <summary>批量写入后按 seq 重排，保证并行下载时历史仍按时间倒序。</summary>
+    public static void RecordMany(IEnumerable<HistoryEntry> entries)
+    {
+        lock (Gate)
+        {
+            var changed = false;
+            foreach (var entry in entries)
+            {
+                Items.RemoveAll(e => e.Path == entry.Path);
+                Items.Add(entry);
+                changed = true;
+            }
+            if (!changed) return;
+            Items.Sort((a, b) => b.Seq.CompareTo(a.Seq));
+            while (Items.Count > Max)
+            {
+                Items.RemoveAt(Items.Count - 1);
+            }
+            Save();
+        }
+    }
+
     public static HistoryEntry? Get(int index)
     {
         lock (Gate)

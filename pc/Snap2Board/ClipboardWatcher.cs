@@ -6,7 +6,7 @@ using System.Windows.Forms;
 
 namespace Snap2Board;
 
-internal sealed record ClipboardImage(byte[] Png, string Sha256, string PixelHash, int Width, int Height);
+internal sealed record ClipboardImage(byte[] Png, string Sha256, int Width, int Height);
 
 /// <summary>监听系统剪贴板里的位图。变化后等 250ms 再读，避开源程序「先写空再写满」的中间态。</summary>
 internal sealed class ClipboardWatcher : IDisposable
@@ -62,6 +62,9 @@ internal sealed class ClipboardWatcher : IDisposable
         _capturing = true;
         try
         {
+            // 刚被本进程写过的剪贴板：直接用序号认定回声。
+            // 先比序号再碰数据，避免为了判断回声去触发自己登记的 DIB 延迟渲染。
+            if (GetClipboardSequenceNumber() == ClipboardWriter.LastSequence) return;
             if (!Clipboard.ContainsImage()) return;
             var before = GetClipboardSequenceNumber();
             using var image = ReadWithRetry();
@@ -72,12 +75,11 @@ internal sealed class ClipboardWatcher : IDisposable
                 return;
             }
 
-            var pixelHash = ImageHash.Of(image);
             using var stream = new MemoryStream();
             image.Save(stream, ImageFormat.Png);
             var png = stream.ToArray();
             var sha = Convert.ToHexString(SHA256.HashData(png)).ToLowerInvariant();
-            ImageCaptured?.Invoke(new ClipboardImage(png, sha, pixelHash, image.Width, image.Height));
+            ImageCaptured?.Invoke(new ClipboardImage(png, sha, image.Width, image.Height));
         }
         catch (Exception ex)
         {

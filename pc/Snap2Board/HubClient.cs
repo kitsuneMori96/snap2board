@@ -128,4 +128,28 @@ internal sealed class HubClient
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsByteArrayAsync(ct);
     }
+
+    /// <summary>边收边写盘边算 SHA-256，全程不把整张图留在内存里。</summary>
+    public async Task<string> DownloadToFileAsync(
+        string host, int port, string token, string id, string destPath, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Get, $"http://{host}:{port}/api/v1/items/{id}/content");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        response.EnsureSuccessStatusCode();
+        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        await using var dest = new FileStream(
+            destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
+            System.Security.Cryptography.HashAlgorithmName.SHA256);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = await source.ReadAsync(buffer, ct)) > 0)
+        {
+            hash.AppendData(buffer, 0, read);
+            await dest.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
 }

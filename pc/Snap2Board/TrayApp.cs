@@ -7,6 +7,16 @@ namespace Snap2Board;
 
 internal sealed class TrayApp : ApplicationContext
 {
+    private const long CatchUpMaxAgeMs = 5 * 60 * 1000;
+    // 手机热点带宽有限，2 路并行足够把「新图先到」的好处落到实处，又不至于互相抢带宽
+    private const int MaxParallelDownloads = 2;
+    // 历史本身只留 10 条，一次补课再往下拉也会被裁掉
+    private const int MaxCatchUpPerBatch = 10;
+    // 单条失败最多跨轮重试几次；到点放弃，绝不长期占着队列
+    private const int PendingMaxAttempts = 3;
+
+    private sealed record PendingDownload(HubItem Item, int Attempts);
+
     private readonly Config _config;
     private readonly HubClient _hub = new();
     private readonly NotifyIcon _tray;
@@ -27,6 +37,9 @@ internal sealed class TrayApp : ApplicationContext
     private PanelForm? _panel;
     private DateTime _lastProbeLogAt;
     private string _lastProbeNote = "";
+    // 跨轮重试的坏图（按 id 去重），只由轮询线程读写
+    private readonly Dictionary<string, PendingDownload> _pending = new();
+    private long _lastWrittenSeq;
 
     internal string StatusText => _statusText;
 
@@ -43,7 +56,12 @@ internal sealed class TrayApp : ApplicationContext
     public TrayApp(CliOptions options)
     {
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        // 剪贴板延迟渲染的宿主窗口必须建在有消息循环的 UI 线程上
+        ClipboardWriter.Init();
+        Toast.Init();
         _config = Config.Load();
+        // 重启后不要把更旧的历史图重新写到剪贴板
+        _lastWrittenSeq = ClipboardHistory.All().Select(e => e.Seq).DefaultIfEmpty(0).Max();
         if (!string.IsNullOrWhiteSpace(options.Host))
         {
             ApplyHostArgument(options.Host);
@@ -91,7 +109,12 @@ internal sealed class TrayApp : ApplicationContext
             // 构造函数里还没有消息循环，等 Application.Run 起来再开窗
             _ui.Post(_ => ShowPanel(), null);
         }
-        _ = Task.Run(() => PollLoopAsync(_cts.Token));
+        _ = Task.Run(async () =>
+        {
+            // 先清理再轮询，避免清理和下载临时文件撞车
+            PruneMedia();
+            await PollLoopAsync(_cts.Token);
+        });
     }
 
     internal void ShowPanel()
@@ -155,8 +178,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         try
         {
-            var bytes = File.ReadAllBytes(entry.Path);
-            ClipboardWriter.Write(entry.Path, bytes, entry.Mime);
+            ClipboardWriter.Write(entry.Path, entry.Mime);
             ClipboardHistory.Record(entry);
             AppLog.Info($"恢复历史 #{entry.Seq} {entry.Name}");
             ShowBalloon($"已恢复 #{entry.Seq}");
@@ -170,11 +192,6 @@ internal sealed class TrayApp : ApplicationContext
     private void OnClipboardImage(ClipboardImage image)
     {
         if (!_pushEnabled) return;
-        if (ClipboardWriter.IsRecentWrite(image.PixelHash))
-        {
-            AppLog.Info("跳过回显：这张图刚从手机来");
-            return;
-        }
         if (image.Sha256 == _lastPushedSha) return;
         if (image.Png.Length > 50 * 1024 * 1024)
         {
@@ -218,7 +235,7 @@ internal sealed class TrayApp : ApplicationContext
             var png = stream.ToArray();
             var sha = Convert.ToHexString(SHA256.HashData(png)).ToLowerInvariant();
             _lastPushedSha = sha;
-            _ = Task.Run(() => PushAsync(new ClipboardImage(png, sha, "", img.Width, img.Height)));
+            _ = Task.Run(() => PushAsync(new ClipboardImage(png, sha, img.Width, img.Height)));
         }
         catch (Exception ex)
         {
@@ -247,6 +264,11 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex)
         {
             AppLog.Info($"上传异常: {ex.Message}");
+        }
+        finally
+        {
+            // PNG 缓冲和大图解码都是几十 MB 的临时分配，上传完把内存还给系统
+            MemoryCleanup.Trim();
         }
     }
 
@@ -381,69 +403,233 @@ internal sealed class TrayApp : ApplicationContext
 
         _lastSyncAt = DateTime.Now;
 
-        HubItem? newest = null;
-        string? newestPath = null;
-        var pulled = 0;
+        // ① 分类：旧图/回声/重复全在内存里判定，下载前就丢掉。
+        //    这样任何一张慢图都挡不住排在它后面的新图。
+        var nowMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
         var seenThisBatch = new HashSet<string>();
+        var fresh = new List<HubItem>();
+        long batchMaxSeq = 0;
+        var expired = 0;
         foreach (var item in items)
         {
+            batchMaxSeq = Math.Max(batchMaxSeq, item.Seq);
             if (item.Origin == "windows")
             {
-                _config.Cursor = item.Seq;
-                _config.Save();
                 AppLog.Info($"跳过回传 #{item.Seq} {item.Name}（PC 自己上传的）");
+                continue;
+            }
+            // 断线补课时不再追太久以前拍的图，只补 5 分钟内的
+            if (item.CapturedAt > 0 && nowMs - item.CapturedAt > CatchUpMaxAgeMs)
+            {
+                expired++;
+                AppLog.Info($"跳过过期条目 #{item.Seq} {item.Name}" +
+                    $"（拍摄于 {(nowMs - item.CapturedAt) / 60000} 分钟前，超过补课时限）");
                 continue;
             }
             if (item.Sha256.Length > 0 && !seenThisBatch.Add(item.Sha256))
             {
-                _config.Cursor = item.Seq;
-                _config.Save();
                 AppLog.Info($"跳过同批重复 #{item.Seq} {item.Name}");
                 continue;
             }
-            string path;
-            try
-            {
-                path = await EnsureFileAsync(item, ct);
-            }
-            catch (HttpRequestException ex)
-                when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-            {
-                // 源文件在手机上已不可读：跳过并推进游标，否则整批永远卡在这一条
-                _config.Cursor = item.Seq;
-                _config.Save();
-                AppLog.Info($"跳过失效条目 #{item.Seq} {item.Name}（手机上已无法读取源图）");
-                continue;
-            }
-            ClipboardHistory.Record(new HistoryEntry(
-                item.Seq, item.Name, path, item.Mime, item.Sha256, item.CapturedAt));
-            newest = item;
-            newestPath = path;
-            pulled++;
-            _config.Cursor = item.Seq;
-            _config.Save();
-            AppLog.Info($"拉取 #{item.Seq} {item.Name} ({item.Size} bytes) -> {path}");
+            fresh.Add(item);
         }
 
-        if (newest != null && newestPath != null)
+        // ② 积压很多时只补最新几张：历史只留 10 条，再旧的下下来也会被裁掉
+        if (fresh.Count > MaxCatchUpPerBatch)
         {
-            var bytes = await File.ReadAllBytesAsync(newestPath, ct);
-            ClipboardWriter.Write(newestPath, bytes, newest.Mime);
+            fresh.Sort((a, b) => b.Seq.CompareTo(a.Seq));
+            for (var i = MaxCatchUpPerBatch; i < fresh.Count; i++)
+            {
+                AppLog.Info($"跳过积压旧图 #{fresh[i].Seq} {fresh[i].Name}（只补最新 {MaxCatchUpPerBatch} 张）");
+            }
+            fresh.RemoveRange(MaxCatchUpPerBatch, fresh.Count - MaxCatchUpPerBatch);
+        }
+
+        // ③ 上轮没成功的条目并入队列；它们不占游标，也不会挡新图
+        var pendingBefore = new Dictionary<string, PendingDownload>(_pending);
+        var ids = new HashSet<string>(fresh.Select(i => i.Id));
+        foreach (var pending in pendingBefore.Values)
+        {
+            if (!ids.Add(pending.Item.Id)) continue;
+            if (pending.Item.Sha256.Length > 0 && !seenThisBatch.Add(pending.Item.Sha256)) continue;
+            fresh.Add(pending.Item);
+        }
+
+        // ④ 从最新的一张开始拉：新截图/新照片第一时间进剪贴板，旧图随后补齐
+        fresh.Sort((a, b) => b.Seq.CompareTo(a.Seq));
+        var newestSeq = fresh.Count > 0 ? fresh[0].Seq : 0L;
+
+        var nextPending = new Dictionary<string, PendingDownload>();
+        var results = new List<HistoryEntry>();
+        var pulled = 0;
+        var writtenSeq = 0L;
+        var writtenName = "";
+        (long Seq, string Path, string Mime, string Name)? best = null;
+        var stateGate = new object();
+
+        await Parallel.ForEachAsync(
+            fresh,
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = MaxParallelDownloads,
+                CancellationToken = ct
+            },
+            async (item, token) =>
+            {
+                var attempts = pendingBefore.TryGetValue(item.Id, out var prev) ? prev.Attempts : 0;
+                try
+                {
+                    var (path, sha) = await EnsureFileAsync(item, token);
+                    AppLog.Info($"拉取 #{item.Seq} {item.Name} ({item.Size} bytes) -> {path}");
+
+                    var writeNow = false;
+                    lock (stateGate)
+                    {
+                        pulled++;
+                        // 历史等全部下载完再按 seq 倒序写入，避免并行完成顺序把最新一张挤出前 10
+                        results.Add(new HistoryEntry(
+                            item.Seq, item.Name, path, item.Mime, sha, item.CapturedAt));
+                        if (best == null || item.Seq > best.Value.Seq)
+                        {
+                            best = (item.Seq, path, item.Mime, item.Name);
+                        }
+                        // 本批最新一张一到手就写剪贴板，不用等旧图补完
+                        writeNow = item.Seq == newestSeq;
+                    }
+                    // 严格按 seq 单调写入：并行的完成顺序不会让旧图覆盖新图
+                    if (writeNow && TryWriteToClipboard(item.Seq, path, item.Mime, item.Name))
+                    {
+                        lock (stateGate)
+                        {
+                            writtenSeq = item.Seq;
+                            writtenName = item.Name;
+                        }
+                    }
+                }
+                catch (HttpRequestException ex)
+                    when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    // 源文件在手机上已不可读：跳过，不挡后面的图
+                    AppLog.Info($"跳过失效条目 #{item.Seq} {item.Name}（手机上已无法读取源图）");
+                }
+                catch (InvalidDataException ex)
+                {
+                    // 手机上索引的还是拍摄中途的半截文件：不能落盘，也不能卡住后面的图
+                    AppLog.Info($"跳过损坏条目 #{item.Seq} {item.Name}: {ex.Message}");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    var tries = attempts + 1;
+                    lock (stateGate)
+                    {
+                        if (tries >= PendingMaxAttempts)
+                        {
+                            AppLog.Info($"放弃 #{item.Seq} {item.Name}（连续失败 {tries} 次）: {ex.Message}");
+                        }
+                        else
+                        {
+                            nextPending[item.Id] = new PendingDownload(item, tries);
+                            AppLog.Info($"暂存待重试 #{item.Seq} {item.Name}（第 {tries} 次失败）: {ex.Message}");
+                        }
+                    }
+                }
+            });
+
+        // 批量写入后按 seq 重排：并行完成顺序不影响「最近 10 张」的时间顺序
+        ClipboardHistory.RecordMany(results);
+
+        _pending.Clear();
+        foreach (var (key, value) in nextPending) _pending[key] = value;
+
+        // 本批最新一张失败时，退而求其次只写成功里最新的一张（同样受 seq 单调约束）
+        if (writtenSeq == 0 && best is { } fallback &&
+            TryWriteToClipboard(fallback.Seq, fallback.Path, fallback.Mime, fallback.Name))
+        {
+            writtenSeq = fallback.Seq;
+            writtenName = fallback.Name;
+        }
+
+        if (writtenSeq > 0)
+        {
             if (pulled > 1)
             {
-                AppLog.Info($"断线补课 {pulled} 张，剪贴板只写最新 #{newest.Seq}，其余在历史里");
-                ShowBalloon($"补课 {pulled} 张，已复制最新 #{newest.Seq}");
+                AppLog.Info($"断线补课 {pulled} 张，剪贴板只写最新 #{writtenSeq}，其余在历史里");
+                ShowBalloon($"补课 {pulled} 张，已复制最新 #{writtenSeq}");
             }
             else
             {
-                ShowBalloon($"已复制: {newest.Name}");
+                ShowBalloon($"已复制: {writtenName}");
             }
+        }
+        else if (expired > 0)
+        {
+            AppLog.Info($"补课跳过 {expired} 张超过 5 分钟的旧图");
+            ShowBalloon($"跳过 {expired} 张超过 5 分钟的旧图");
+        }
+
+        if (pulled > 0) PruneMedia();
+
+        // 游标批末统一存一次：即使中间有图失败，也让后面的新图先走
+        if (batchMaxSeq > _config.Cursor)
+        {
+            _config.Cursor = batchMaxSeq;
+            _config.Save();
         }
 
         SetStatus($"已连接 {_host}:{_config.Port}");
     }
 
-    private async Task<string> EnsureFileAsync(HubItem item, CancellationToken ct)
+    /// <summary>媒体目录只服务历史里的 10 张；其余下载副本清掉，别让缓存无限长。</summary>
+    private static void PruneMedia()
+    {
+        try
+        {
+            if (!Directory.Exists(AppLog.MediaRoot)) return;
+            var keep = new HashSet<string>(
+                ClipboardHistory.All().Select(e => Path.GetFullPath(e.Path)),
+                StringComparer.OrdinalIgnoreCase);
+            var removed = 0;
+            long freed = 0;
+            foreach (var file in Directory.EnumerateFiles(AppLog.MediaRoot, "*", SearchOption.AllDirectories))
+            {
+                if (keep.Contains(Path.GetFullPath(file))) continue;
+                try
+                {
+                    var length = new FileInfo(file).Length;
+                    File.Delete(file);
+                    removed++;
+                    freed += length;
+                }
+                catch
+                {
+                }
+            }
+            if (removed > 0)
+            {
+                AppLog.Info($"清理媒体缓存 {removed} 个文件，释放 {freed / (1024 * 1024)} MB");
+            }
+            foreach (var dir in Directory.EnumerateDirectories(AppLog.MediaRoot, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Info($"清理媒体缓存失败: {ex.Message}");
+        }
+    }
+
+    private async Task<(string Path, string Sha)> EnsureFileAsync(HubItem item, CancellationToken ct)
     {
         var stamp = item.CapturedAt > 0
             ? DateTimeOffset.FromUnixTimeMilliseconds(item.CapturedAt).LocalDateTime
@@ -452,20 +638,62 @@ internal sealed class TrayApp : ApplicationContext
         Directory.CreateDirectory(directory);
 
         var key = item.Sha256.Length > 0 ? item.Sha256 : item.Id;
-        var file = Path.Combine(directory, key + ExtensionFor(item));
-        if (File.Exists(file)) return file;
-
-        var data = await _hub.DownloadAsync(_host, _config.Port, _config.Token, item.Id, ct);
-        var actual = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
-        if (item.Sha256.Length > 0 && actual != item.Sha256)
+        var cached = Path.Combine(directory, key + ExtensionFor(item));
+        if (File.Exists(cached))
         {
-            AppLog.Info($"哈希不一致 {item.Id}: {actual} != {item.Sha256}");
+            if (ImageIntegrity.LooksComplete(cached, item.Mime, item.Name))
+            {
+                return (cached, item.Sha256);
+            }
+            AppLog.Info($"缓存文件不完整，重新下载: {Path.GetFileName(cached)}");
+            try
+            {
+                File.Delete(cached);
+            }
+            catch
+            {
+            }
         }
 
-        var tmp = file + ".tmp";
-        await File.WriteAllBytesAsync(tmp, data, ct);
+        // 手机侧 Content-Length 现在取真实文件长度；如果仍拿到半截内容，重试后再决定
+        // 并行下载时同一批的临时文件必须各用各的，避免互相覆盖
+        var tmp = Path.Combine(directory, $"{key}.{item.Id}.download.tmp");
+        var actual = "";
+        var hashOk = false;
+        var complete = false;
+        var attempt = 0;
+        for (; attempt < 3; attempt++)
+        {
+            actual = await _hub.DownloadToFileAsync(_host, _config.Port, _config.Token, item.Id, tmp, ct);
+            hashOk = item.Sha256.Length == 0 || actual == item.Sha256;
+            complete = ImageIntegrity.LooksComplete(tmp, item.Mime, item.Name);
+            if (hashOk && complete) break;
+            AppLog.Info($"下载校验未通过 #{item.Seq} {item.Name}（第 {attempt + 1} 次）: " +
+                $"{(complete ? "" : "内容不完整")}" +
+                $"{(hashOk ? "" : $" 哈希不一致 {actual[..12]}…")}");
+            if (attempt < 2) await Task.Delay(500, ct);
+        }
+
+        if (!complete)
+        {
+            var length = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
+            try
+            {
+                File.Delete(tmp);
+            }
+            catch
+            {
+            }
+            throw new InvalidDataException($"重试后内容仍不完整（{length} bytes）");
+        }
+        if (!hashOk)
+        {
+            AppLog.Info($"手机索引哈希与内容不一致，按实际内容保存 #{item.Seq} {item.Name}（索引可能是拍照写入中的旧值）");
+        }
+
+        var file = Path.Combine(directory, actual + ExtensionFor(item));
         File.Move(tmp, file, true);
-        return file;
+        return (file, actual);
     }
 
     private static string ExtensionFor(HubItem item)
@@ -593,14 +821,20 @@ internal sealed class TrayApp : ApplicationContext
         }, null);
     }
 
+    /// <summary>只让更新的 seq 写剪贴板，并行下载的完成顺序不会让旧图覆盖新图。</summary>
+    private bool TryWriteToClipboard(long seq, string path, string mime, string name)
+    {
+        if (seq <= _lastWrittenSeq) return false;
+        _lastWrittenSeq = seq;
+        ClipboardWriter.Write(path, mime);
+        AppLog.Info($"剪贴板写入 #{seq} {name}");
+        return true;
+    }
+
     private void ShowBalloon(string text)
     {
-        _ui.Post(_ =>
-        {
-            _tray.BalloonTipTitle = "Snap2Board";
-            _tray.BalloonTipText = text;
-            _tray.ShowBalloonTip(1500);
-        }, null);
+        // 系统托盘气泡最短也会停 5 秒左右，改用自绘轻提示，约 500ms 自动消失
+        Toast.Show(text);
     }
 
     private static void OpenFolder(string path)
@@ -632,6 +866,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         _cts.Cancel();
         _watcher.Dispose();
+        ClipboardWriter.FlushOnExit();
         if (_panel != null)
         {
             _panel.AllowClose();
@@ -641,6 +876,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         _tray.Visible = false;
         _tray.Dispose();
+        Toast.CloseAll();
         ExitThread();
     }
 }
