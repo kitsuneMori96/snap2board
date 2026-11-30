@@ -15,7 +15,11 @@ internal sealed class TrayApp : ApplicationContext
     // 单条失败最多跨轮重试几次；到点放弃，绝不长期占着队列
     private const int PendingMaxAttempts = 3;
 
+    // 连拍组：拍摄时间相差 30 秒内的图视为同一组题目，一起放进剪贴板文件列表
+    private const long BurstWindowMs = 30 * 1000;
+
     private sealed record PendingDownload(HubItem Item, int Attempts);
+    private sealed record BurstEntry(long Seq, string Path, string Mime, string Name, long CapturedAt);
 
     private readonly Config _config;
     private readonly HubClient _hub = new();
@@ -39,6 +43,9 @@ internal sealed class TrayApp : ApplicationContext
     private string _lastProbeNote = "";
     // 跨轮重试的坏图（按 id 去重），只由轮询线程读写
     private readonly Dictionary<string, PendingDownload> _pending = new();
+    // 当前连拍组的文件列表，用来刷新剪贴板里的多文件内容
+    private readonly List<BurstEntry> _burst = new();
+    private readonly object _burstGate = new();
     private long _lastWrittenSeq;
 
     internal string StatusText => _statusText;
@@ -457,14 +464,13 @@ internal sealed class TrayApp : ApplicationContext
 
         // ④ 从最新的一张开始拉：新截图/新照片第一时间进剪贴板，旧图随后补齐
         fresh.Sort((a, b) => b.Seq.CompareTo(a.Seq));
-        var newestSeq = fresh.Count > 0 ? fresh[0].Seq : 0L;
 
         var nextPending = new Dictionary<string, PendingDownload>();
         var results = new List<HistoryEntry>();
         var pulled = 0;
         var writtenSeq = 0L;
         var writtenName = "";
-        (long Seq, string Path, string Mime, string Name)? best = null;
+        var writtenCount = 0;
         var stateGate = new object();
 
         await Parallel.ForEachAsync(
@@ -482,27 +488,18 @@ internal sealed class TrayApp : ApplicationContext
                     var (path, sha) = await EnsureFileAsync(item, token);
                     AppLog.Info($"拉取 #{item.Seq} {item.Name} ({item.Size} bytes) -> {path}");
 
-                    var writeNow = false;
-                    lock (stateGate)
-                    {
-                        pulled++;
-                        // 历史等全部下载完再按 seq 倒序写入，避免并行完成顺序把最新一张挤出前 10
-                        results.Add(new HistoryEntry(
-                            item.Seq, item.Name, path, item.Mime, sha, item.CapturedAt));
-                        if (best == null || item.Seq > best.Value.Seq)
-                        {
-                            best = (item.Seq, path, item.Mime, item.Name);
-                        }
-                        // 本批最新一张一到手就写剪贴板，不用等旧图补完
-                        writeNow = item.Seq == newestSeq;
-                    }
-                    // 严格按 seq 单调写入：并行的完成顺序不会让旧图覆盖新图
-                    if (writeNow && TryWriteToClipboard(item.Seq, path, item.Mime, item.Name))
+                    var entry = new HistoryEntry(
+                        item.Seq, item.Name, path, item.Mime, sha, item.CapturedAt);
+                    lock (stateGate) pulled++;
+                    // 并入当前连拍组：图片槽保持最新一张，文件列表带上整组页面
+                    var primary = AddToBurstAndWrite(entry);
+                    if (primary != null)
                     {
                         lock (stateGate)
                         {
-                            writtenSeq = item.Seq;
-                            writtenName = item.Name;
+                            writtenSeq = primary.Seq;
+                            writtenName = primary.Name;
+                            writtenCount = BurstCount;
                         }
                     }
                 }
@@ -545,20 +542,12 @@ internal sealed class TrayApp : ApplicationContext
         _pending.Clear();
         foreach (var (key, value) in nextPending) _pending[key] = value;
 
-        // 本批最新一张失败时，退而求其次只写成功里最新的一张（同样受 seq 单调约束）
-        if (writtenSeq == 0 && best is { } fallback &&
-            TryWriteToClipboard(fallback.Seq, fallback.Path, fallback.Mime, fallback.Name))
-        {
-            writtenSeq = fallback.Seq;
-            writtenName = fallback.Name;
-        }
-
         if (writtenSeq > 0)
         {
-            if (pulled > 1)
+            if (writtenCount > 1)
             {
-                AppLog.Info($"断线补课 {pulled} 张，剪贴板只写最新 #{writtenSeq}，其余在历史里");
-                ShowBalloon($"补课 {pulled} 张，已复制最新 #{writtenSeq}");
+                AppLog.Info($"本组 {writtenCount} 张已在剪贴板（图片槽 #{writtenSeq}，文件列表 {writtenCount} 个）");
+                ShowBalloon($"已复制 {writtenCount} 张，图片为最新 #{writtenSeq}");
             }
             else
             {
@@ -821,14 +810,63 @@ internal sealed class TrayApp : ApplicationContext
         }, null);
     }
 
-    /// <summary>只让更新的 seq 写剪贴板，并行下载的完成顺序不会让旧图覆盖新图。</summary>
-    private bool TryWriteToClipboard(long seq, string path, string mime, string name)
+    /// <summary>
+    /// 把新图并入当前连拍组，再用整组文件刷新剪贴板：
+    /// 图片槽永远是组内 seq 最大（最新）的一张，文件列表带上整组页面。
+    /// 返回实际写入的组内最新一张；旧补课图不会覆盖更新的剪贴板。
+    /// </summary>
+    private BurstEntry? AddToBurstAndWrite(HistoryEntry entry)
     {
-        if (seq <= _lastWrittenSeq) return false;
-        _lastWrittenSeq = seq;
-        ClipboardWriter.Write(path, mime);
-        AppLog.Info($"剪贴板写入 #{seq} {name}");
-        return true;
+        var captured = entry.CapturedAt > 0
+            ? entry.CapturedAt
+            : DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        BurstEntry primary;
+        string[] paths;
+        lock (_burstGate)
+        {
+            var newestCaptured = _burst.Count > 0 ? _burst.Max(e => e.CapturedAt) : 0;
+            if (_burst.Count > 0)
+            {
+                if (captured > newestCaptured + BurstWindowMs)
+                {
+                    // 隔得够久，开始新的一组
+                    _burst.Clear();
+                }
+                else if (captured < newestCaptured - BurstWindowMs)
+                {
+                    // 断线补课追上来的旧图，不并入正在用的这组，也不覆盖剪贴板
+                    if (entry.Seq <= _lastWrittenSeq) return null;
+                    _burst.Clear();
+                }
+            }
+
+            if (_burst.All(e => e.Path != entry.Path))
+            {
+                _burst.Add(new BurstEntry(entry.Seq, entry.Path, entry.Mime, entry.Name, captured));
+            }
+            if (_burst.Count > 20) _burst.RemoveRange(0, _burst.Count - 20);
+
+            primary = _burst.MaxBy(e => e.Seq)!;
+            if (primary.Seq < _lastWrittenSeq) return null;
+            _lastWrittenSeq = primary.Seq;
+            paths = _burst
+                .OrderBy(e => e.CapturedAt)
+                .Select(e => e.Path)
+                .Where(File.Exists)
+                .ToArray();
+        }
+
+        ClipboardWriter.Write(paths, primary.Path, primary.Mime);
+        AppLog.Info($"剪贴板写入 #{primary.Seq} {primary.Name}（本组 {paths.Length} 张）");
+        return primary;
+    }
+
+    private int BurstCount
+    {
+        get
+        {
+            lock (_burstGate) return _burst.Count;
+        }
     }
 
     private void ShowBalloon(string text)

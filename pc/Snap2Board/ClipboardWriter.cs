@@ -77,17 +77,24 @@ internal static class ClipboardWriter
         };
     }
 
-    public static void Write(string path, string mime)
+    public static void Write(string path, string mime) => Write(new[] { path }, path, mime);
+
+    /// <summary>
+    /// 图片槽只放 primary（最新一张，兼容所有 AI 站）；
+    /// CF_HDROP 放整组文件，支持多文件粘贴的应用可一次带上多页题目。
+    /// </summary>
+    public static void Write(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime)
     {
         Init();
+        var paths = dropPaths.ToArray();
         if (Environment.CurrentManagedThreadId == _uiThread)
         {
-            Apply(path, mime);
+            Apply(paths, primaryPath, primaryMime);
             return;
         }
         try
         {
-            _owner!.BeginInvoke(new Action(() => Apply(path, mime)));
+            _owner!.BeginInvoke(new Action(() => Apply(paths, primaryPath, primaryMime)));
         }
         catch (Exception ex)
         {
@@ -123,12 +130,12 @@ internal static class ClipboardWriter
         }
     }
 
-    private static void Apply(string path, string mime)
+    private static void Apply(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime)
     {
-        _pending = (path, mime);
-        var drop = BuildDrop(path);
-        var fileNameW = BuildText(path, unicode: true);
-        var fileName = BuildText(path, unicode: false);
+        _pending = (primaryPath, primaryMime);
+        var drop = BuildDrop(dropPaths);
+        var fileNameW = BuildText(primaryPath, unicode: true);
+        var fileName = BuildText(primaryPath, unicode: false);
 
         if (!OpenClipboardWithRetry(10))
         {
@@ -146,7 +153,7 @@ internal static class ClipboardWriter
             SetOwned(FileNameWFormat, fileNameW);
             SetOwned(FileNameFormat, fileName);
             if (!SetDelayed(CF_DIB)) AppLog.Info("剪贴板登记 DIB 延迟渲染失败");
-            if (mime.Equals("image/png", StringComparison.OrdinalIgnoreCase))
+            if (primaryMime.Equals("image/png", StringComparison.OrdinalIgnoreCase))
             {
                 SetDelayed(PngFormat);
             }
@@ -157,7 +164,7 @@ internal static class ClipboardWriter
         }
 
         _lastSequence = GetClipboardSequenceNumber();
-        AppLog.Info($"剪贴板已登记: {Path.GetFileName(path)}（延迟渲染）");
+        AppLog.Info($"剪贴板已登记: {Path.GetFileName(primaryPath)}（延迟渲染，文件 {dropPaths.Count} 个）");
     }
 
     private static bool OpenClipboardWithRetry(int attempts)
@@ -223,11 +230,16 @@ internal static class ClipboardWriter
         MemoryCleanup.Trim();
     }
 
-    // DROPFILES + UTF-16 路径（双 \0 结尾）
-    private static IntPtr BuildDrop(string path)
+    // DROPFILES + 多个 UTF-16 路径（每个 \0 结尾，列表末尾再补一个 \0）
+    private static IntPtr BuildDrop(IReadOnlyList<string> paths)
     {
-        var full = Path.GetFullPath(path);
-        var text = Encoding.Unicode.GetBytes(full + "\0\0");
+        var files = paths
+            .Where(File.Exists)
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (files.Count == 0) return IntPtr.Zero;
+        var text = Encoding.Unicode.GetBytes(string.Join("\0", files) + "\0\0");
         var size = 20 + text.Length;
         var handle = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)size);
         if (handle == IntPtr.Zero) return IntPtr.Zero;
