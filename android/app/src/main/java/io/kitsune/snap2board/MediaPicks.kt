@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.MediaStore
 import java.security.MessageDigest
 
@@ -16,6 +17,26 @@ data class MediaPick(
     val size: Long,
     val capturedAt: Long
 )
+
+/** sha 和字节数必须来自同一次读取，否则索引里的 size 会和哈希对不上。 */
+data class FileDigest(val sha256: String, val size: Long)
+
+private const val TAIL_SIZE = 32
+
+private val JPEG_END = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+
+// 魅族相机在 JPEG 末尾追加一张 PNG（水印/缩略图），所以 JPEG 也可能以 IEND 结尾
+private val PNG_END = byteArrayOf(
+    0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte()
+)
+
+private fun ByteArray.endsWith(suffix: ByteArray): Boolean {
+    if (size < suffix.size) return false
+    for (i in suffix.indices) {
+        if (this[size - suffix.size + i] != suffix[i]) return false
+    }
+    return true
+}
 
 object MediaPicks {
 
@@ -88,26 +109,96 @@ object MediaPicks {
         return 0L
     }
 
-    fun sha256(resolver: ContentResolver, uri: Uri): String? {
+    fun sha256(data: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+
+    /**
+     * 边读边算哈希，并检查文件尾是否完整。相机写完前 openInputStream 读到的是一段
+     * 截断的 JPEG（字节数还会继续涨），这种半成品不能入队。
+     */
+    fun digest(resolver: ContentResolver, uri: Uri, mime: String): FileDigest? {
         val digest = MessageDigest.getInstance("SHA-256")
         val stream = try {
             resolver.openInputStream(uri)
         } catch (t: Throwable) {
             null
         } ?: return null
+        var total = 0L
+        val tail = ByteArray(TAIL_SIZE)
         stream.use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
+                if (read >= TAIL_SIZE) {
+                    System.arraycopy(buffer, read - TAIL_SIZE, tail, 0, TAIL_SIZE)
+                } else {
+                    System.arraycopy(tail, read, tail, 0, TAIL_SIZE - read)
+                    System.arraycopy(buffer, 0, tail, TAIL_SIZE - read, read)
+                }
+                total += read
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        if (!looksComplete(mime, tail, total)) return null
+        return FileDigest(digest.digest().joinToString("") { "%02x".format(it) }, total)
     }
 
-    fun sha256(data: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+    private fun looksComplete(mime: String, tail: ByteArray, total: Long): Boolean {
+        if (total < 16) return false
+        val t = if (total >= tail.size) tail else tail.copyOfRange(tail.size - total.toInt(), tail.size)
+        return when (mime.lowercase()) {
+            "image/jpeg" -> t.endsWith(JPEG_END) || t.endsWith(PNG_END)
+            "image/png" -> t.endsWith(PNG_END)
+            else -> true
+        }
+    }
+
+    /** 文件当前的真实长度；MediaStore 的 SIZE 列在相机写盘期间会是旧值，不能拿它当长度。 */
+    fun statSize(context: Context, uri: Uri): Long? {
+        return try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+                val size = try {
+                    if (descriptor.length >= 0) descriptor.length else descriptor.parcelFileDescriptor.statSize
+                } catch (t: Throwable) {
+                    -1L
+                }
+                size.takeIf { it > 0 }
+            }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 魅族相机建完 MediaStore 行后还会继续写好几秒，中间会停顿超过 400ms，
+     * 所以要求大小连续静默 1.5s 才算写完（1.5s 内增量读 6 次）。
+     */
+    fun awaitStableSize(context: Context, uri: Uri, timeoutMs: Long = 20000L): Long? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var last = -1L
+        var repeats = 0
+        while (true) {
+            val size = statSize(context, uri) ?: -1L
+            if (size > 0 && size == last) {
+                repeats++
+            } else {
+                repeats = 0
+            }
+            if (size > 0) last = size
+            if (repeats >= STABLE_REPEATS) return size
+            if (SystemClock.elapsedRealtime() >= deadline) return null
+            try {
+                Thread.sleep(STABLE_INTERVAL_MS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+    }
+
+    private const val STABLE_INTERVAL_MS = 250L
+    private const val STABLE_REPEATS = 5
 
     private fun read(cursor: Cursor): MediaPick {
         val id = cursor.getLong(0)

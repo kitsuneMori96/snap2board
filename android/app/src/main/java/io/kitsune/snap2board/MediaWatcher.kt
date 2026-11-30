@@ -21,13 +21,14 @@ import java.util.concurrent.TimeUnit
 class MediaWatcher(
     private val context: Context,
     private val prefs: Prefs,
-    private val onPick: (MediaPick) -> Unit
+    private val onPick: (MediaPick) -> Boolean
 ) {
     private val lock = Any()
     private var observer: ContentObserver? = null
     private var scheduler: ScheduledExecutorService? = null
     private var pending: ScheduledFuture<*>? = null
     private var started = false
+    private val attempts = mutableMapOf<Long, Int>()
 
     fun start() {
         synchronized(lock) {
@@ -79,23 +80,75 @@ class MediaWatcher(
         }
     }
 
+    /** 相机写完不一定会再发 onChange，自己排一次重试，避免新图一直卡在水位后。 */
+    private fun retryLater() {
+        synchronized(lock) {
+            if (!started) return
+            pending?.cancel(false)
+            pending = scheduler?.schedule({ drain() }, RETRY_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
     private fun drain() {
         if (!started) return
         try {
             val since = prefs.mediaWatermark
             val picks = MediaPicks.queryNew(context, since)
             if (picks.isEmpty()) return
+            var watermark = since
+            var queued = 0
             var failed = 0
             for (pick in picks) {
-                try {
-                    onPick(pick)
+                // 行还在但文件已删/读不到：别为它耗满超时，直接跳过
+                if (MediaPicks.statSize(context, pick.uri) == null) {
+                    HubLog.log("${pick.name} 源文件已不可读，跳过")
+                    watermark = pick.id
+                    continue
+                }
+                // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
+                val stableSize = MediaPicks.awaitStableSize(context, pick.uri)
+                if (stableSize == null) {
+                    val tries = (attempts[pick.id] ?: 0) + 1
+                    if (tries >= MAX_ATTEMPTS) {
+                        attempts.remove(pick.id)
+                        failed++
+                        HubLog.log("${pick.name} 写入迟迟不结束，跳过")
+                        watermark = pick.id
+                        continue
+                    }
+                    attempts[pick.id] = tries
+                    HubLog.log("${pick.name} 仍在写入，留待下次")
+                    retryLater()
+                    break
+                }
+                val ok = try {
+                    onPick(pick.copy(size = stableSize))
                 } catch (t: Throwable) {
                     failed++
                     HubLog.log("处理 ${pick.name} 失败: ${t.message}")
+                    false
                 }
+                if (!ok) {
+                    val tries = (attempts[pick.id] ?: 0) + 1
+                    if (tries >= MAX_ATTEMPTS) {
+                        attempts.remove(pick.id)
+                        failed++
+                        HubLog.log("${pick.name} 多次读取不完整，跳过")
+                        watermark = pick.id
+                        continue
+                    }
+                    attempts[pick.id] = tries
+                    retryLater()
+                    break
+                }
+                attempts.remove(pick.id)
+                queued++
+                watermark = pick.id
             }
-            prefs.mediaWatermark = picks.last().id
-            HubLog.log("检测到 ${picks.size} 张新图（失败 $failed），水位=${prefs.mediaWatermark}")
+            if (watermark != since) {
+                prefs.mediaWatermark = watermark
+            }
+            HubLog.log("检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），水位=$watermark")
         } catch (t: Throwable) {
             HubLog.log("自动监听处理异常: ${t.message}")
         }
@@ -113,5 +166,7 @@ class MediaWatcher(
     companion object {
         // 截图落盘后尽快进队列；400ms 足够合并相机/系统的一次突发写入
         private const val DEBOUNCE_MS = 400L
+        private const val RETRY_MS = 2000L
+        private const val MAX_ATTEMPTS = 3
     }
 }

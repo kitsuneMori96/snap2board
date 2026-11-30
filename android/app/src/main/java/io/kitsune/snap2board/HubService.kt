@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
@@ -35,6 +36,7 @@ class HubService : Service() {
         var lastError: String? = null
 
         private const val MAX_UPLOAD = 50L * 1024 * 1024
+        private const val READ_TIMEOUT_MS = 15000L
     }
 
     private lateinit var prefs: Prefs
@@ -96,19 +98,25 @@ class HubService : Service() {
         watcher?.start()
     }
 
-    private fun autoCapture(pick: MediaPick) {
-        val sha = MediaPicks.sha256(contentResolver, pick.uri)
-        if (sha == null) {
-            HubLog.log("自动读取失败: ${pick.name}")
-            return
+    /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
+    private fun autoCapture(pick: MediaPick): Boolean {
+        val info = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
+        if (info == null) {
+            HubLog.log("自动读取不完整，稍后重试: ${pick.name}")
+            return false
         }
-        if (store.hasSha(sha)) {
+        if (info.size != pick.size) {
+            HubLog.log("${pick.name} 读取期间仍在增长（${pick.size}→${info.size}），稍后重试")
+            return false
+        }
+        if (store.hasSha(info.sha256)) {
             HubLog.log("跳过重复: ${pick.name}")
-            return
+            return true
         }
-        val entry = store.add(pick, sha)
-        HubLog.log("自动入队 #${entry.seq} ${pick.name} (${pick.size} bytes)")
+        val entry = store.add(pick.copy(size = info.size), info.sha256)
+        HubLog.log("自动入队 #${entry.seq} ${pick.name} (${info.size} bytes)")
         notify("已自动发送 #${entry.seq}")
+        return true
     }
 
     private fun startWatchdog() {
@@ -282,24 +290,45 @@ class HubService : Service() {
         } catch (t: Throwable) {
             return notFound()
         }
+
+        // 索引里的 size 可能是相机写盘中途记下的旧值，Content-Length 必须取当前真实长度，
+        // 否则电脑按旧的短长度读完就把文件截断了
+        val descriptor = try {
+            contentResolver.openAssetFileDescriptor(uri, "r")
+        } catch (t: Throwable) {
+            null
+        }
+        if (descriptor != null) {
+            val length = try {
+                if (descriptor.length >= 0) descriptor.length else descriptor.parcelFileDescriptor.statSize
+            } catch (t: Throwable) {
+                -1L
+            }
+            if (length > 0) {
+                return HttpResponse.stream(entry.mime, length, forceClose = true) { output ->
+                    descriptor.use { afd ->
+                        afd.createInputStream().use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            var remaining = length
+                            while (remaining > 0) {
+                                val want = minOf(buffer.size.toLong(), remaining).toInt()
+                                val read = input.read(buffer, 0, want)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                remaining -= read
+                            }
+                        }
+                    }
+                }
+            }
+            runCatching { descriptor.close() }
+        }
+
         val stream = try {
             contentResolver.openInputStream(uri)
         } catch (t: Throwable) {
             null
         } ?: return notFound()
-
-        if (entry.size > 0) {
-            return HttpResponse.stream(entry.mime, entry.size, forceClose = true) { output ->
-                stream.use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                    }
-                }
-            }
-        }
         val data = stream.use { it.readBytes() }
         return HttpResponse.bytes(200, entry.mime, data)
     }
@@ -323,14 +352,25 @@ class HubService : Service() {
                     return@execute
                 }
                 HubLog.log("读取 ${pick.name} (${pick.size} bytes)")
-                val sha = MediaPicks.sha256(contentResolver, pick.uri)
-                if (sha == null) {
-                    HubLog.log("读取文件失败: ${pick.name}")
+                var info: FileDigest? = null
+                val deadline = SystemClock.elapsedRealtime() + READ_TIMEOUT_MS
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    val stableSize = MediaPicks.awaitStableSize(this, pick.uri) ?: break
+                    val d = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
+                    if (d != null && d.size == stableSize) {
+                        info = d
+                        break
+                    }
+                    Thread.sleep(500)
+                }
+                val digest = info
+                if (digest == null) {
+                    HubLog.log("读取文件失败（仍在写入或不完整）: ${pick.name}")
                     notify("读取失败")
                     return@execute
                 }
-                val entry = store.add(pick, sha)
-                HubLog.log("已入队 #${entry.seq} ${sha.take(12)}… ${entry.name}")
+                val entry = store.add(pick.copy(size = digest.size), digest.sha256)
+                HubLog.log("已入队 #${entry.seq} ${digest.sha256.take(12)}… ${entry.name} (${digest.size} bytes)")
                 notify("已发送 #${entry.seq}")
             } catch (t: Throwable) {
                 HubLog.log("发送异常: ${t.message}")
