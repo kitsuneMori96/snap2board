@@ -58,6 +58,8 @@ internal static class ClipboardWriter
     private static System.Windows.Forms.Timer? _trimTimer;
     private static (string Path, string Mime)? _pending;
     private static volatile uint _lastSequence;
+    // EmptyClipboard 会同步回调 WM_DESTROYCLIPBOARD，重新登记期间不能被它把新任务清掉
+    private static bool _writing;
 
     /// <summary>最近一次自己写入剪贴板后的序号；监听端先比它，命中就不用再解码整图。</summary>
     public static uint LastSequence => _lastSequence;
@@ -132,7 +134,6 @@ internal static class ClipboardWriter
 
     private static void Apply(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime)
     {
-        _pending = (primaryPath, primaryMime);
         var drop = BuildDrop(dropPaths);
         var fileNameW = BuildText(primaryPath, unicode: true);
         var fileName = BuildText(primaryPath, unicode: false);
@@ -146,9 +147,13 @@ internal static class ClipboardWriter
             return;
         }
 
+        _writing = true;
         try
         {
+            // 必须先 EmptyClipboard 再登记 _pending：清空时系统会同步回调 WM_DESTROYCLIPBOARD，
+            // 若先赋值就会被清成 null，延迟渲染拿不到路径，粘贴出来是空图。
             EmptyClipboard();
+            _pending = (primaryPath, primaryMime);
             if (!SetOwned(CF_HDROP, drop)) AppLog.Info("剪贴板登记 FileDrop 失败");
             SetOwned(FileNameWFormat, fileNameW);
             SetOwned(FileNameFormat, fileName);
@@ -160,6 +165,7 @@ internal static class ClipboardWriter
         }
         finally
         {
+            _writing = false;
             CloseClipboard();
         }
 
@@ -412,7 +418,9 @@ internal static class ClipboardWriter
                     }
                     return;
                 case WM_DESTROYCLIPBOARD:
-                    _pending = null;
+                    // EmptyClipboard 会先回调这里，而新任务随后才登记；
+                    // 重新登记期间（_writing）不能清，否则延迟渲染拿到空路径，粘出来是空图。
+                    if (!_writing) _pending = null;
                     return;
             }
             base.WndProc(ref m);

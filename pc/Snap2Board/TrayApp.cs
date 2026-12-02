@@ -515,7 +515,13 @@ internal sealed class TrayApp : ApplicationContext
 
                     var entry = new HistoryEntry(
                         item.Seq, item.Name, path, item.Mime, sha, item.CapturedAt);
-                    lock (stateGate) pulled++;
+                    lock (stateGate)
+                    {
+                        pulled++;
+                        // 一定要进 results：历史没记录的话，下面 PruneMedia 会把它当缓存删掉，
+                        // 剪贴板延迟渲染时文件已不存在，粘出来就是空图。
+                        results.Add(entry);
+                    }
                     // 并入当前连拍组：图片槽保持最新一张，文件列表带上整组页面
                     var primary = AddToBurstAndWrite(entry);
                     if (primary != null)
