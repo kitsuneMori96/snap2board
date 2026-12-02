@@ -417,20 +417,25 @@ internal sealed class TrayApp : ApplicationContext
         var fresh = new List<HubItem>();
         long batchMaxSeq = 0;
         var expired = 0;
+        long expiredMinSeq = 0;
+        long expiredMaxSeq = 0;
+        long expiredNewestCapturedAt = 0;
+        var echo = 0;
         foreach (var item in items)
         {
             batchMaxSeq = Math.Max(batchMaxSeq, item.Seq);
             if (item.Origin == "windows")
             {
-                AppLog.Info($"跳过回传 #{item.Seq} {item.Name}（PC 自己上传的）");
+                echo++;
                 continue;
             }
             // 断线补课时不再追太久以前拍的图，只补 5 分钟内的
             if (item.CapturedAt > 0 && nowMs - item.CapturedAt > CatchUpMaxAgeMs)
             {
                 expired++;
-                AppLog.Info($"跳过过期条目 #{item.Seq} {item.Name}" +
-                    $"（拍摄于 {(nowMs - item.CapturedAt) / 60000} 分钟前，超过补课时限）");
+                if (expiredMinSeq == 0) expiredMinSeq = item.Seq;
+                expiredMaxSeq = item.Seq;
+                expiredNewestCapturedAt = Math.Max(expiredNewestCapturedAt, item.CapturedAt);
                 continue;
             }
             if (item.Sha256.Length > 0 && !seenThisBatch.Add(item.Sha256))
@@ -460,6 +465,26 @@ internal sealed class TrayApp : ApplicationContext
             if (!ids.Add(pending.Item.Id)) continue;
             if (pending.Item.Sha256.Length > 0 && !seenThisBatch.Add(pending.Item.Sha256)) continue;
             fresh.Add(pending.Item);
+        }
+
+        // 汇总日志：一张一行会在断线补课时刷出上百行，反而看不出问题
+        if (expired > 0)
+        {
+            var newestAge = expiredNewestCapturedAt > 0
+                ? $"最新一张拍摄于 {(nowMs - expiredNewestCapturedAt) / 60000} 分钟前"
+                : "拍摄时间未知";
+            AppLog.Info($"跳过过期条目 {expired} 张（#{expiredMinSeq}…#{expiredMaxSeq}，{newestAge}，超过 5 分钟补课时限）");
+        }
+        if (echo > 0)
+        {
+            AppLog.Info($"跳过回传条目 {echo} 张（PC 自己上传的）");
+        }
+
+        // 本批全是过期/回声/重复时立刻推进游标并落盘。
+        // 否则下一轮会原样拿到同一批，日志里就成了「反复跳过过期条目」的死循环。
+        if (fresh.Count == 0)
+        {
+            AdvanceCursor(batchMaxSeq);
         }
 
         // ④ 从最新的一张开始拉：新截图/新照片第一时间进剪贴板，旧图随后补齐
@@ -563,13 +588,17 @@ internal sealed class TrayApp : ApplicationContext
         if (pulled > 0) PruneMedia();
 
         // 游标批末统一存一次：即使中间有图失败，也让后面的新图先走
-        if (batchMaxSeq > _config.Cursor)
-        {
-            _config.Cursor = batchMaxSeq;
-            _config.Save();
-        }
+        AdvanceCursor(batchMaxSeq);
 
         SetStatus($"已连接 {_host}:{_config.Port}");
+    }
+
+    /// <summary>游标只向前推进，每批最多落盘一次。</summary>
+    private void AdvanceCursor(long seq)
+    {
+        if (seq <= _config.Cursor) return;
+        _config.Cursor = seq;
+        _config.Save();
     }
 
     /// <summary>媒体目录只服务历史里的 10 张；其余下载副本清掉，别让缓存无限长。</summary>

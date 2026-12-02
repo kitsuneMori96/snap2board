@@ -36,8 +36,10 @@ internal sealed class Config
             {
                 File.WriteAllText(Path, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
             }
-            catch
+            catch (Exception ex)
             {
+                // 以前这里静默失败，游标存不下去会表现为「重启后又从头补课一遍」
+                AppLog.Info($"保存配置失败: {ex.Message}");
             }
         }
     }
