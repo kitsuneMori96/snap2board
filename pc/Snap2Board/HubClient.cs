@@ -46,7 +46,7 @@ internal sealed class HubClient
         }
         catch (OperationCanceledException)
         {
-            return (null, "超时（1.5s 内无响应）");
+            return (null, "超时（2.5s 内无响应）");
         }
         catch (HttpRequestException ex)
         {

@@ -742,7 +742,8 @@ internal sealed class TrayApp : ApplicationContext
         var probes = candidates.Select(async candidate =>
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            // Tailscale 走中继时首包可能要一两秒，1.5s 容易把在线节点判成离线
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(2500));
             var (health, error) = await _hub.ProbeAsync(candidate, _config.Port, timeout.Token);
             return (candidate, health, error);
         }).ToList();

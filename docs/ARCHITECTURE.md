@@ -59,7 +59,7 @@
 
 ### 2.2 Windows（Client）
 
-- **GatewayDiscovery**：候选地址 = 上次可用地址 + 127.0.0.1 + 所有 IPv4 网卡的默认网关（去重），并发探测 `GET /health`（各 1.5 s 超时），应答且 `service == "snap2board"` 者即为 hub。托盘另提供「指定地址…」，兜底 USB 网络共享等非热点场景。
+- **GatewayDiscovery**：候选地址 = 上次可用地址 + 127.0.0.1 + 所有 IPv4 网卡的默认网关 + Tailscale 在线节点（去重），并发探测 `GET /health`（各 2.5 s 超时），应答且 `service == "snap2board"` 者即为 hub。Tailscale 没有可探的默认网关，改为解析 `tailscale status --json` 的 Peer 列表（优先 Android、跳过离线节点，30 s 缓存）；CLI 不存在时静默跳过。托盘另提供「指定地址…」，兜底 USB 网络共享等非热点场景。
 - **Diagnostics**：`--diag` 写 `%LOCALAPPDATA%\Snap2Board\diag.txt` 并打开记事本，列出网卡/网关/配置（不写 token）+ 逐个候选的探测结果，用于在陌生电脑上一分钟定位连不上的原因。
 - **HubClient**：轮询 `GET /items?since=<cursor>` 补齐；跳过 `origin == windows` 的回声项，并在同一批内按 sha256 去重（手机端监听可能对同一 uri 重复入队）。
 - **Store**：`%LOCALAPPDATA%\Snap2Board\media\<yyyyMM>\<sha256>.<ext>`，`.tmp` → rename 原子落盘。
