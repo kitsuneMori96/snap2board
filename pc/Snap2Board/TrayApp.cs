@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Security.Cryptography;
@@ -43,6 +44,7 @@ internal sealed class TrayApp : ApplicationContext
     private string _lastProbeNote = "";
     // 跨轮重试的坏图（按 id 去重），只由轮询线程读写
     private readonly Dictionary<string, PendingDownload> _pending = new();
+    private readonly ConcurrentDictionary<string, byte> _abandoned = new();
     // 当前连拍组的文件列表，用来刷新剪贴板里的多文件内容
     private readonly List<BurstEntry> _burst = new();
     private readonly object _burstGate = new();
@@ -429,6 +431,7 @@ internal sealed class TrayApp : ApplicationContext
                 echo++;
                 continue;
             }
+            if (_abandoned.ContainsKey(item.Id)) continue;
             // 断线补课时不再追太久以前拍的图，只补 5 分钟内的
             if (item.CapturedAt > 0 && nowMs - item.CapturedAt > CatchUpMaxAgeMs)
             {
@@ -496,6 +499,7 @@ internal sealed class TrayApp : ApplicationContext
         var writtenSeq = 0L;
         var writtenName = "";
         var writtenCount = 0;
+        long failedSeq = 0;
         var stateGate = new object();
 
         await Parallel.ForEachAsync(
@@ -537,11 +541,13 @@ internal sealed class TrayApp : ApplicationContext
                 catch (HttpRequestException ex)
                     when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
                 {
+                    _abandoned.TryAdd(item.Id, 0);
                     // 源文件在手机上已不可读：跳过，不挡后面的图
                     AppLog.Info($"跳过失效条目 #{item.Seq} {item.Name}（手机上已无法读取源图）");
                 }
                 catch (InvalidDataException ex)
                 {
+                    _abandoned.TryAdd(item.Id, 0);
                     // 手机上索引的还是拍摄中途的半截文件：不能落盘，也不能卡住后面的图
                     AppLog.Info($"跳过损坏条目 #{item.Seq} {item.Name}: {ex.Message}");
                 }
@@ -556,11 +562,13 @@ internal sealed class TrayApp : ApplicationContext
                     {
                         if (tries >= PendingMaxAttempts)
                         {
+                            _abandoned.TryAdd(item.Id, 0);
                             AppLog.Info($"放弃 #{item.Seq} {item.Name}（连续失败 {tries} 次）: {ex.Message}");
                         }
                         else
                         {
                             nextPending[item.Id] = new PendingDownload(item, tries);
+                            failedSeq = failedSeq == 0 ? item.Seq : Math.Min(failedSeq, item.Seq);
                             AppLog.Info($"暂存待重试 #{item.Seq} {item.Name}（第 {tries} 次失败）: {ex.Message}");
                         }
                     }
@@ -588,13 +596,12 @@ internal sealed class TrayApp : ApplicationContext
         else if (expired > 0)
         {
             AppLog.Info($"补课跳过 {expired} 张超过 5 分钟的旧图");
-            ShowBalloon($"跳过 {expired} 张超过 5 分钟的旧图");
         }
 
         if (pulled > 0) PruneMedia();
 
-        // 游标批末统一存一次：即使中间有图失败，也让后面的新图先走
-        AdvanceCursor(batchMaxSeq);
+        // 游标只越过连续完成的前缀；失败项仍可在重启后从手机索引重新取回。
+        AdvanceCursor(failedSeq > 0 ? failedSeq - 1 : batchMaxSeq);
 
         SetStatus($"已连接 {_host}:{_config.Port}");
     }
@@ -603,8 +610,9 @@ internal sealed class TrayApp : ApplicationContext
     private void AdvanceCursor(long seq)
     {
         if (seq <= _config.Cursor) return;
+        var previous = _config.Cursor;
         _config.Cursor = seq;
-        _config.Save();
+        if (!_config.Save()) _config.Cursor = previous;
     }
 
     /// <summary>媒体目录只服务历史里的 10 张；其余下载副本清掉，别让缓存无限长。</summary>

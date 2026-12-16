@@ -2,6 +2,7 @@ package io.kitsune.snap2board
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -82,6 +83,7 @@ class MainActivity : Activity() {
                 refresh()
             }
         })
+        root.addView(button("传输压缩设置") { chooseCompression() })
         root.addView(button("发送最新截图") { dispatch(HubService.ACTION_SEND_SCREENSHOT) })
         root.addView(button("发送最新照片") { dispatch(HubService.ACTION_SEND_PHOTO) })
         root.addView(button("重新生成配对码") {
@@ -130,6 +132,21 @@ class MainActivity : Activity() {
                 dispatch(intent.action!!)
             }
         }
+    }
+
+    private fun chooseCompression() {
+        val qualities = intArrayOf(0, 92, 82, 68)
+        val labels = arrayOf("原图", "JPEG 高质量", "JPEG 均衡（推荐）", "JPEG 小体积")
+        val selected = qualities.indexOf(prefs.jpegQuality).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("照片传输压缩")
+            .setSingleChoiceItems(labels, selected) { dialog, which ->
+                prefs.jpegQuality = qualities[which]
+                HubLog.log("照片传输设置为 ${labels[which]}")
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun startHub() {

@@ -95,14 +95,13 @@ class MediaWatcher(
             val since = prefs.mediaWatermark
             val picks = MediaPicks.queryNew(context, since)
             if (picks.isEmpty()) return
-            var watermark = since
             var queued = 0
             var failed = 0
+            var blocked = false
             for (pick in picks) {
                 // 行还在但文件已删/读不到：别为它耗满超时，直接跳过
                 if (MediaPicks.statSize(context, pick.uri) == null) {
                     HubLog.log("${pick.name} 源文件已不可读，跳过")
-                    watermark = pick.id
                     continue
                 }
                 // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
@@ -113,11 +112,11 @@ class MediaWatcher(
                         attempts.remove(pick.id)
                         failed++
                         HubLog.log("${pick.name} 写入迟迟不结束，跳过")
-                        watermark = pick.id
                         continue
                     }
                     attempts[pick.id] = tries
                     HubLog.log("${pick.name} 仍在写入，留待下次")
+                    blocked = true
                     retryLater()
                     break
                 }
@@ -134,21 +133,21 @@ class MediaWatcher(
                         attempts.remove(pick.id)
                         failed++
                         HubLog.log("${pick.name} 多次读取不完整，跳过")
-                        watermark = pick.id
                         continue
                     }
                     attempts[pick.id] = tries
+                    blocked = true
                     retryLater()
                     break
                 }
                 attempts.remove(pick.id)
                 queued++
-                watermark = pick.id
             }
-            if (watermark != since) {
-                prefs.mediaWatermark = watermark
+            if (!blocked) {
+                val watermark = picks.maxOf { it.id }
+                if (watermark > since) prefs.mediaWatermark = watermark
             }
-            HubLog.log("检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），水位=$watermark")
+            HubLog.log("检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），水位=${prefs.mediaWatermark}")
         } catch (t: Throwable) {
             HubLog.log("自动监听处理异常: ${t.message}")
         }

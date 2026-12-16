@@ -100,12 +100,18 @@ class HubService : Service() {
 
     /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
     private fun autoCapture(pick: MediaPick): Boolean {
-        val info = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
+        val prepared = try {
+            MediaPicks.prepareForTransfer(this, pick, prefs.jpegQuality)
+        } catch (t: Throwable) {
+            HubLog.log("准备传输图片失败 ${pick.name}: ${t.message}")
+            return false
+        }
+        val info = MediaPicks.digest(contentResolver, prepared.uri, prepared.mime)
         if (info == null) {
             HubLog.log("自动读取不完整，稍后重试: ${pick.name}")
             return false
         }
-        if (info.size != pick.size) {
+        if (prefs.jpegQuality <= 0 && info.size != pick.size) {
             HubLog.log("${pick.name} 读取期间仍在增长（${pick.size}→${info.size}），稍后重试")
             return false
         }
@@ -113,8 +119,8 @@ class HubService : Service() {
             HubLog.log("跳过重复: ${pick.name}")
             return true
         }
-        val entry = store.add(pick.copy(size = info.size), info.sha256)
-        HubLog.log("自动入队 #${entry.seq} ${pick.name} (${info.size} bytes)")
+        val entry = store.add(prepared.copy(size = info.size), info.sha256)
+        HubLog.log("自动入队 #${entry.seq} ${entry.name} (${info.size} bytes)")
         notify("已自动发送 #${entry.seq}")
         return true
     }
@@ -352,24 +358,33 @@ class HubService : Service() {
                     return@execute
                 }
                 HubLog.log("读取 ${pick.name} (${pick.size} bytes)")
+                var prepared: MediaPick? = null
                 var info: FileDigest? = null
                 val deadline = SystemClock.elapsedRealtime() + READ_TIMEOUT_MS
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val stableSize = MediaPicks.awaitStableSize(this, pick.uri) ?: break
-                    val d = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
-                    if (d != null && d.size == stableSize) {
+                    val candidate = try {
+                        MediaPicks.prepareForTransfer(this, pick, prefs.jpegQuality)
+                    } catch (t: Throwable) {
+                        HubLog.log("压缩图片失败 ${pick.name}: ${t.message}")
+                        break
+                    }
+                    val d = MediaPicks.digest(contentResolver, candidate.uri, candidate.mime)
+                    if (d != null && (prefs.jpegQuality > 0 || d.size == stableSize)) {
+                        prepared = candidate
                         info = d
                         break
                     }
                     Thread.sleep(500)
                 }
                 val digest = info
-                if (digest == null) {
+                val transferPick = prepared
+                if (digest == null || transferPick == null) {
                     HubLog.log("读取文件失败（仍在写入或不完整）: ${pick.name}")
                     notify("读取失败")
                     return@execute
                 }
-                val entry = store.add(pick.copy(size = digest.size), digest.sha256)
+                val entry = store.add(transferPick.copy(size = digest.size), digest.sha256)
                 HubLog.log("已入队 #${entry.seq} ${digest.sha256.take(12)}… ${entry.name} (${digest.size} bytes)")
                 notify("已发送 #${entry.seq}")
             } catch (t: Throwable) {

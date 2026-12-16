@@ -27,6 +27,12 @@ class Prefs(context: Context) {
             sp.edit().putInt("port", value).apply()
         }
 
+    var jpegQuality: Int
+        get() = sp.getInt("jpeg_quality", 82)
+        set(value) {
+            sp.edit().putInt("jpeg_quality", value).apply()
+        }
+
     /** -1 表示尚未初始化；初始化时顶到当前相册最大 _id。 */
     var mediaWatermark: Long
         get() = sp.getLong("media_watermark", -1L)

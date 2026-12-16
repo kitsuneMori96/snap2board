@@ -50,7 +50,8 @@
 
 - **HubServer**（自研极简 HTTP，`MiniHttpServer.kt`）：绑定 `0.0.0.0:28642`，每连接一线程，只服务一个对端。M0 实测足够；M2 需要 WS 时再评估是否引入 Ktor，避免提前背依赖。
 - **ItemStore**（Room）：`items(seq INTEGER PK AUTOINCREMENT, id, sha256 UNIQUE, mime, size, captured_at, origin, rel_path, local_uri)`。`seq` 是全局单调游标，PC 用它补课。
-- **MediaWatcher**：`ContentResolver.registerContentObserver(Images.EXTERNAL_CONTENT_URI)`。触发后查询 `_id > watermark AND is_pending = 0 AND owner_package_name != 本包`，按 `_id` 升序处理，**先推进水位再处理**。
+- **MediaWatcher**：`ContentResolver.registerContentObserver(Images.EXTERNAL_CONTENT_URI)`。触发后查询 `_id > watermark AND is_pending = 0 AND owner_package_name != 本包`，按 `_id` 从新到旧检查；遇到仍在写入的条目会冻结水位并重试，避免新照片排在长时间写入的旧照片后面。
+- **传输压缩**：手机设置可选择原图或 JPEG 高质量/均衡/小体积。压缩仅生成 App 私有副本，不改写相册原图；索引 MIME、大小和 SHA 对应实际传输文件。
 - **ReceiveSink**：`insert` → `IS_PENDING=1` → 写入 → `IS_PENDING=0`；`RELATIVE_PATH=DCIM/Snap2Board`，`DATE_TAKEN` 用 PC 端时间戳。该路径不需要任何存储权限。
 - **FGS**：`dataSync` 类型，常驻通知显示「已连接 / PC 离线」。Android 13 没有 A15 的 6 小时限制。
 - **ShizukuGrants**：仅一次性授权与 Shizuku 重启后的补刀，业务逻辑不依赖 Shizuku。
@@ -101,9 +102,9 @@ GET  /api/v1/items/{id}/content         → 原始字节
   2. 手机侧路径白名单只认 `DCIM/` 与 `*/Screenshots/`，落进 `Pictures/Snap2Board/` 的图不在范围内；
   3. PC 侧按**像素哈希**（非 PNG 编码哈希）识别「这张图是 10 秒内我刚从手机写进剪贴板的」，直接跳过，避免把收到的图再推回去。
 - **唤醒补课**：PC 休眠/断开期间产生的图片，连上后按 `since` 拉取，**只把最新一张写入剪贴板**（连续覆盖没有意义），其余进托盘历史（最近 10 张，`history.json` 持久化，点击即可重新写回剪贴板）。实测断开期间攒 3 张，重连后 1 秒内补齐并只复制最新一张。
-- **补课并行**：每批先把旧图/回声/同批重复在内存里剔掉，再对需要下载的条目**按 seq 从新到旧**、2 路并行拉取。最新一张落盘后立即写剪贴板，旧图在后台补齐；历史只留 10 条，积压超过 10 张时更旧的直接跳过。单条失败不再中断整批。
+- **补课并行**：每轮先把旧图/回声/同批重复在内存里剔掉，再对需要下载的条目按 `seq` 从新到旧、2 路并行拉取。最新一张先进入下载并可立即写剪贴板；历史只留 10 条，积压超过 10 张时更旧的直接跳过。旧图下载结束前，新到的条目会在下一轮发现。
 - **连拍组与多文件剪贴板**：拍摄时间相差 30 s 内的图归为同一组。图片槽（CF_DIB/PNG）只放组内最新一张，保证任何 AI 站都能单张粘贴；同时用 CF_HDROP 写入整组文件（按拍摄时间排序），支持多文件粘贴的站点可一次附上多页题目。旧补课图不会覆盖更新的剪贴板；组内文件列表随下载完成自动刷新。
-- **游标推进**：每批处理完统一推进到本批最大 seq（只落盘一次）。下载失败的条目进入跨轮重试队列（最多 3 次后放弃），不占游标、不挡后面的新图；唯一的永久跳过是源图返回 404 或内容始终不完整。
+- **游标推进**：每批处理后推进到本批最大 seq；若有临时失败，只推进到最早失败项之前，避免失败项被游标越过。失败在当前进程最多跨轮重试 3 次，放弃后作为终态跳过；进程重启后未完成项会从已保存游标重新取得。过期/回声/重复/失效内容作为终态跳过；配置写入失败时游标保留旧值并在后续轮次重试保存。
 - **手机索引裁剪**：`items.json` 只保留最近 200 条，`seq` 单调不回收，PC 的 `since` 游标仍然有效。
 
 ## 5. 剪贴板写入（Windows 侧成败关键）

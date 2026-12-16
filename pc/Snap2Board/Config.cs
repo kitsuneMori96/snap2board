@@ -28,18 +28,22 @@ internal sealed class Config
         return new Config();
     }
 
-    public void Save()
+    public bool Save()
     {
         lock (Gate)
         {
+            var temporary = Path + ".tmp";
             try
             {
-                File.WriteAllText(Path, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(temporary, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(temporary, Path, true);
+                return true;
             }
             catch (Exception ex)
             {
-                // 以前这里静默失败，游标存不下去会表现为「重启后又从头补课一遍」
                 AppLog.Info($"保存配置失败: {ex.Message}");
+                try { File.Delete(temporary); } catch { }
+                return false;
             }
         }
     }

@@ -4,9 +4,15 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 
 data class MediaPick(
@@ -65,7 +71,7 @@ object MediaPicks {
         return null
     }
 
-    /** 只返回 _id 大于水位、仍在白名单目录里、已写完的图片，按 _id 升序。 */
+    /** 只返回 _id 大于水位、仍在白名单目录里的图片，按最新 _id 优先。 */
     fun queryNew(context: Context, sinceId: Long): List<MediaPick> {
         val projection = BASE_PROJECTION + MediaStore.MediaColumns.RELATIVE_PATH
         val selection = buildString {
@@ -87,7 +93,7 @@ object MediaPicks {
             projection,
             selection,
             args,
-            "${MediaStore.Images.Media._ID} ASC"
+            "${MediaStore.Images.Media._ID} DESC"
         )?.use { cursor ->
             while (cursor.moveToNext()) {
                 result.add(read(cursor))
@@ -111,6 +117,62 @@ object MediaPicks {
 
     fun sha256(data: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+
+    fun prepareForTransfer(context: Context, pick: MediaPick, quality: Int): MediaPick {
+        if (quality <= 0) return pick
+        val directory = File(context.filesDir, "transcoded")
+        if (!directory.exists()) directory.mkdirs()
+        val output = File(directory, "${pick.id}_$quality.jpg")
+        val tmp = File(directory, "${pick.id}_$quality.tmp")
+        if (!output.exists() || output.length() == 0L) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(pick.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                ?: throw IllegalStateException("无法读取图片")
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 3000) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = context.contentResolver.openInputStream(pick.uri)?.use {
+                BitmapFactory.decodeStream(it, null, options)
+            } ?: throw IllegalStateException("无法解码图片")
+            val orientation = context.contentResolver.openInputStream(pick.uri)?.use {
+                ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+            val matrix = Matrix().apply {
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> postScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> { postScale(-1f, 1f); postRotate(90f) }
+                    ExifInterface.ORIENTATION_TRANSVERSE -> { postScale(-1f, 1f); postRotate(270f) }
+                }
+            }
+            val oriented = if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) {
+                bitmap
+            } else {
+                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also { bitmap.recycle() }
+            }
+            try {
+                FileOutputStream(tmp).use { stream ->
+                    if (!oriented.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), stream)) {
+                        throw IllegalStateException("JPEG 压缩失败")
+                    }
+                }
+                if (!tmp.renameTo(output)) throw IllegalStateException("保存压缩图片失败")
+            } finally {
+                if (oriented !== bitmap) oriented.recycle()
+                else bitmap.recycle()
+                tmp.delete()
+            }
+        }
+        return pick.copy(
+            uri = Uri.fromFile(output),
+            name = pick.name.substringBeforeLast('.', pick.name) + ".jpg",
+            mime = "image/jpeg",
+            size = output.length()
+        )
+    }
 
     /**
      * 边读边算哈希，并检查文件尾是否完整。相机写完前 openInputStream 读到的是一段

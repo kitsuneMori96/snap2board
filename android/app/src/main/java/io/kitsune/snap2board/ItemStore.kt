@@ -1,6 +1,7 @@
 package io.kitsune.snap2board
 
 import android.content.Context
+import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,11 +38,13 @@ class ItemStore(context: Context) {
     }
 
     private val file = File(context.filesDir, "items.json")
+    private val transcodeDir = File(context.filesDir, "transcoded")
     private val items = mutableListOf<Entry>()
     private var nextSeq = 1L
 
     init {
         load()
+        cleanupTranscodes()
     }
 
     @Synchronized
@@ -59,7 +62,9 @@ class ItemStore(context: Context) {
         )
         items.add(entry)
         if (items.size > MAX_ITEMS) {
+            val removed = items.subList(0, items.size - MAX_ITEMS).toList()
             items.subList(0, items.size - MAX_ITEMS).clear()
+            removed.forEach(::deleteUnreferencedTranscode)
         }
         save()
         return entry
@@ -76,6 +81,27 @@ class ItemStore(context: Context) {
 
     @Synchronized
     fun latestSeq(): Long = items.lastOrNull()?.seq ?: 0L
+
+    private fun cleanupTranscodes() {
+        val referenced = items.mapNotNull { entry ->
+            val uri = runCatching { Uri.parse(entry.uri) }.getOrNull() ?: return@mapNotNull null
+            if (uri.scheme != "file") return@mapNotNull null
+            uri.path?.let { runCatching { File(it).canonicalPath }.getOrNull() }
+        }.toSet()
+        transcodeDir.listFiles()?.forEach { file ->
+            val path = runCatching { file.canonicalPath }.getOrNull()
+            if (path != null && path !in referenced) file.delete()
+        }
+    }
+
+    private fun deleteUnreferencedTranscode(entry: Entry) {
+        if (items.any { it.uri == entry.uri }) return
+        val uri = runCatching { Uri.parse(entry.uri) }.getOrNull() ?: return
+        if (uri.scheme != "file") return
+        val path = uri.path ?: return
+        val candidate = File(path).canonicalFile
+        if (candidate.parentFile == transcodeDir.canonicalFile) candidate.delete()
+    }
 
     private fun load() {
         if (!file.exists()) return
