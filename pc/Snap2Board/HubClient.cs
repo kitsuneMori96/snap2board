@@ -28,6 +28,16 @@ internal sealed class HubClient
         Timeout = TimeSpan.FromSeconds(30)
     };
 
+    // SSE 是无限读，不能套用普通请求的 30s 总超时；连接/等响应头单独限时，读流由调用方检测心跳空闲超时
+    private readonly HttpClient _sseHttp = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(2),
+        UseProxy = false
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
     public async Task<(HubHealth? Health, string Error)> ProbeAsync(string host, int port, CancellationToken ct)
     {
         try
@@ -73,6 +83,18 @@ internal sealed class HubClient
         {
             return null;
         }
+    }
+
+    public async Task<HttpResponseMessage> OpenEventsAsync(
+        string host, int port, string token, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Get, $"http://{host}:{port}/api/v1/events");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        headerTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+        return await _sseHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerTimeout.Token);
     }
 
     public async Task<List<HubItem>> ItemsSinceAsync(

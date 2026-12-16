@@ -24,7 +24,7 @@
 
 ```
 ┌──────────────────────── 魅族 18 (Hub, FGS) ────────────────────────┐
-│  MiniHttpServer  0.0.0.0:28642  ── HTTP(下载/补课) + WS(M2 再加)      │
+│  MiniHttpServer  0.0.0.0:28642  ── HTTP(下载/补课) + SSE 事件流      │
 │      │                                                             │
 │  ItemStore(seq 自增)  ◄── MediaWatcher(ContentObserver + 水位)       │
 │      │                       └─ 相机 / 截图 新增                     │
@@ -36,7 +36,7 @@
                                 │ 手机热点 AP（网关 192.168.43.x）
                                 │ Surface 只做出站连接
 ┌───────────────────────────────┴──── Surface Go (Client) ────────────┐
-│  HubClient ── 并发探测候选地址 /health → 轮询 since 游标                  │
+│  HubClient ── 并发探测候选地址 /health → SSE + 按 since 游标补索引       │
 │      │                                                             │
 │      ├─► 下载图片 → 原子落盘 → ClipboardWriter(DIB+PNG+FileDrop)     │
 │      └─► ClipboardWatcher(WM_CLIPBOARDUPDATE) → 回声表 → POST /items │
@@ -62,7 +62,7 @@
 
 - **GatewayDiscovery**：候选地址 = 上次可用地址 + 127.0.0.1 + 所有 IPv4 网卡的默认网关 + Tailscale 在线节点（去重），并发探测 `GET /health`（各 2.5 s 超时），应答且 `service == "snap2board"` 者即为 hub。Tailscale 没有可探的默认网关，改为解析 `tailscale status --json` 的 Peer 列表（优先 Android、跳过离线节点，30 s 缓存）；CLI 不存在时静默跳过。托盘另提供「指定地址…」，兜底 USB 网络共享等非热点场景。
 - **Diagnostics**：`--diag` 写 `%LOCALAPPDATA%\Snap2Board\diag.txt` 并打开记事本，列出网卡/网关/配置（不写 token）+ 逐个候选的探测结果，用于在陌生电脑上一分钟定位连不上的原因。
-- **HubClient**：轮询 `GET /items?since=<cursor>` 补齐；跳过 `origin == windows` 的回声项，并在同一批内按 sha256 去重（手机端监听可能对同一 uri 重复入队）。
+- **HubClient**：优先保持单条 `GET /events` SSE 长连接，收到通知或连接恢复后按 `GET /items?since=<cursor>` 补索引；旧版 hub 返回 404/501 时回退原有轮询。跳过 `origin == windows` 的回声项，并在同一批内按 sha256 去重（手机端监听可能对同一 uri 重复入队）。
 - **Store**：`%LOCALAPPDATA%\Snap2Board\media\<yyyyMM>\<sha256>.<ext>`，`.tmp` → rename 原子落盘。
 - **ClipboardWriter**：独立 STA 线程 + 串行队列；`OpenClipboard` 失败重试 10×20ms。
 - **ClipboardWatcher**：隐藏窗口 + `AddClipboardFormatListener`，收 `WM_CLIPBOARDUPDATE`。
@@ -80,14 +80,17 @@ POST /api/v1/upload       body 即原始图片字节；Authorization: Bearer <to
      X-Sha256: <hex>   X-Captured-At: <ms>   X-Name: <文件名>
      → 200 {seq, id, deduped:false} | 200 {deduped:true} | 400 | 413 | 500
 GET  /api/v1/items?since=<seq>          → {items:[{seq,id,sha256,mime,size,capturedAt,name,uri,origin}], latestSeq}
+GET  /api/v1/events                     Authorization: Bearer <token>
+     → text/event-stream（单消费者）：event: item / data: {"seq":N}
+       event: heartbeat / data: {"time":<ms>}（约每 15 s）；已有连接时新连接 → 409
 GET  /api/v1/items/{id}/content         → 原始字节
 ```
 
 约定：
 
 - **幂等键是 `sha256`**，重传无害；`seq` 只用于游标。
-- 上行（手机→PC）走 `items?since=` 轮询；下行（PC→手机）走 `POST /upload` 直推，语义等价于「把这张图放进相册」。没做 WS：v1 的轮询延迟已经 2s 内，WS 只是锦上添花。
-- **连接复用**：JSON 接口默认 `Connection: keep-alive`（空闲 15 s 断开），电脑 2 s 一次的轮询共用一条 TCP；`/content` 大图仍是一张一连接、响应后即关，避免长度不符时把下一条请求读串。
+- 上行（手机→PC）用 `/events` SSE 通知「有新条目」并立即按 `items?since=` 拉索引，事件只含 `seq`、不含文件名或图片内容；SSE 断开后 PC 按退避重连并在重连成功时补拉索引。下行（PC→手机）走 `POST /upload` 直推，语义等价于「把这张图放进相册」。
+- **连接复用**：JSON 接口默认 `Connection: keep-alive`（空闲 15 s 断开）；上行索引通知使用独立 SSE 长连接与约 15 s 心跳，Windows 空闲时不再每 2 s 发索引请求；`/content` 大图仍是一张一连接、响应后即关，避免长度不符时把下一条请求读串。
 - `origin` 区分来源：`android`（手机产生）与 `windows`（PC 推过去的）。PC 拉到 `windows` 条目只推进游标，不写剪贴板。
 - 配对：手机界面显示 6 位码，PC 托盘输入；PC 地址自动取网关，无需手填。
 - 手机热点本身是 WPA2 加密 + token 鉴权，v1 走 HTTP 可接受；TLS（自签 + App 内 pinning）列入 v2。
@@ -96,15 +99,15 @@ GET  /api/v1/items/{id}/content         → 原始字节
 
 - **首发不灌历史**：安装后首次启动把水位设为 `MAX(_id)`。`上传最近 24h` 作为可选开关，默认关。
 - **路径白名单**：`DCIM/`（魅族相机直接存根目录，其他机型在 `DCIM/Camera/` 也覆盖）、`*/Screenshots/`，可配置。
-- **防抖**：相机写盘会连发多次 UPDATE，回调合并 0.4s，并校验文件大小稳定后再读。
+- **防抖与写入诊断**：相机写盘会连发多次 UPDATE，回调合并 0.4s，并要求文件大小连续稳定后再读。`MediaReadDiag` 按 MediaStore `_id` 记录首次发现、首次可读样本、长度最后变化、稳定放行和最终原文件摘要；早期样本只在内存中计算，不写文件、不进入传输。当前诊断不改变稳定判据。
 - **回声抑制三闸**（实测生效）：
   1. 手机侧查询带 `owner_package_name != 本包`，PC 推来的图由本包写入，永远不进上报队列；
   2. 手机侧路径白名单只认 `DCIM/` 与 `*/Screenshots/`，落进 `Pictures/Snap2Board/` 的图不在范围内；
   3. PC 侧按**像素哈希**（非 PNG 编码哈希）识别「这张图是 10 秒内我刚从手机写进剪贴板的」，直接跳过，避免把收到的图再推回去。
 - **唤醒补课**：PC 休眠/断开期间产生的图片，连上后按 `since` 拉取，**只把最新一张写入剪贴板**（连续覆盖没有意义），其余进托盘历史（最近 10 张，`history.json` 持久化，点击即可重新写回剪贴板）。实测断开期间攒 3 张，重连后 1 秒内补齐并只复制最新一张。
-- **补课并行**：每轮先把旧图/回声/同批重复在内存里剔掉，再对需要下载的条目按 `seq` 从新到旧、2 路并行拉取。最新一张先进入下载并可立即写剪贴板；历史只留 10 条，积压超过 10 张时更旧的直接跳过。旧图下载结束前，新到的条目会在下一轮发现。
+- **发现与下载解耦**：常驻发现循环持续维护 SSE 与索引刷新；下载队列有界、按 `id` 去重并按 `seq` 从新到旧优先处理，全局最多 2 路并行。每次索引刷新先把旧图/回声/重复在内存里剔掉；最新一张先进入下载并可立即写剪贴板；历史只留 10 条，积压超过 10 张时更旧的直接跳过。旧图下载结束前，SSE 通知会继续触发索引刷新并将新条目入队。
 - **连拍组与多文件剪贴板**：拍摄时间相差 30 s 内的图归为同一组。图片槽（CF_DIB/PNG）只放组内最新一张，保证任何 AI 站都能单张粘贴；同时用 CF_HDROP 写入整组文件（按拍摄时间排序），支持多文件粘贴的站点可一次附上多页题目。旧补课图不会覆盖更新的剪贴板；组内文件列表随下载完成自动刷新。
-- **游标推进**：每批处理后推进到本批最大 seq；若有临时失败，只推进到最早失败项之前，避免失败项被游标越过。失败在当前进程最多跨轮重试 3 次，放弃后作为终态跳过；进程重启后未完成项会从已保存游标重新取得。过期/回声/重复/失效内容作为终态跳过；配置写入失败时游标保留旧值并在后续轮次重试保存。
+- **游标推进**：只推进连续到达终态的前缀并在落盘成功后生效；只要前缀后还有排队、下载中或待重试项就停在其之前，避免失败项被游标越过。失败在当前进程最多重试 3 次，放弃后作为终态跳过；进程重启后未完成项会从已保存游标重新取得。过期/回声/重复/失效内容作为终态跳过；配置写入失败时游标保留旧值并在后续轮次重试保存。
 - **手机索引裁剪**：`items.json` 只保留最近 200 条，`seq` 单调不回收，PC 的 `since` 游标仍然有效。
 
 ## 5. 剪贴板写入（Windows 侧成败关键）

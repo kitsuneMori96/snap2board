@@ -37,12 +37,14 @@ class HubService : Service() {
 
         private const val MAX_UPLOAD = 50L * 1024 * 1024
         private const val READ_TIMEOUT_MS = 15000L
+        private const val SSE_HEARTBEAT_MS = 15000L
     }
 
     private lateinit var prefs: Prefs
     private lateinit var store: ItemStore
     private var server: MiniHttpServer? = null
     private var watcher: MediaWatcher? = null
+    private val eventStream = EventStream()
     private val executor = Executors.newSingleThreadExecutor()
     private val watchdog = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "s2b-watchdog").apply { isDaemon = true }
@@ -53,6 +55,7 @@ class HubService : Service() {
         super.onCreate()
         prefs = Prefs(this)
         store = ItemStore(this)
+        store.onAdded = { entry -> eventStream.publish(entry.seq) }
         HubLog.initialize(filesDir)
         createChannel()
         val notification = buildNotification("正在启动")
@@ -83,6 +86,7 @@ class HubService : Service() {
     override fun onDestroy() {
         watcher?.stop()
         watcher = null
+        eventStream.closeActive()
         server?.stop()
         server = null
         running = false
@@ -101,11 +105,23 @@ class HubService : Service() {
 
     /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
     private fun autoCapture(pick: MediaPick): Boolean {
+        val sourceDigestStarted = SystemClock.elapsedRealtime()
+        val sourceInfo = if (prefs.jpegQuality > 0) {
+            MediaPicks.digest(contentResolver, pick.uri, pick.mime)
+        } else null
+        if (prefs.jpegQuality > 0) {
+            HubLog.log(
+                "diag stage=source_reference pick=${pick.id} ms=${SystemClock.elapsedRealtime() - sourceDigestStarted} " +
+                    "bytes=${sourceInfo?.size ?: -1L} sha256=${sourceInfo?.sha256?.take(12) ?: "-"} " +
+                    "tail=${sourceInfo?.tailSignature ?: "-"}"
+            )
+        }
         val prepareStarted = SystemClock.elapsedRealtime()
         val prepared = try {
             MediaPicks.prepareForTransfer(this, pick, prefs.jpegQuality)
         } catch (t: Throwable) {
             HubLog.log("准备传输图片失败 ${pick.name}: ${t.message}")
+            MediaReadDiag.onCaptureRejected(pick, "prepare_failed", pick.size)
             return false
         }
         val prepareMs = SystemClock.elapsedRealtime() - prepareStarted
@@ -114,17 +130,23 @@ class HubService : Service() {
         val digestMs = SystemClock.elapsedRealtime() - digestStarted
         if (info == null) {
             HubLog.log("自动读取不完整，稍后重试: ${pick.name}")
+            MediaReadDiag.onCaptureRejected(pick, "digest_incomplete", pick.size)
             return false
         }
         if (prefs.jpegQuality <= 0 && info.size != pick.size) {
             HubLog.log("${pick.name} 读取期间仍在增长（${pick.size}→${info.size}），稍后重试")
+            MediaReadDiag.onCaptureRejected(pick, "size_changed_during_capture", pick.size, info.size)
             return false
         }
+        HubLog.log("perf stage=final_digest media=${pick.id} bytes=${info.size} sha256_prefix=${info.sha256.take(16)} tail=${info.tailSignature}")
         if (store.hasSha(info.sha256)) {
             HubLog.log("跳过重复: ${pick.name}")
+            MediaReadDiag.onSkipped(pick, "duplicate")
             return true
         }
         val entry = store.add(prepared.copy(size = info.size), info.sha256)
+        val originalInfo = sourceInfo ?: if (prefs.jpegQuality <= 0) info else null
+        MediaReadDiag.onAccepted(pick, originalInfo, info)
         HubLog.log("perf stage=prepare media=${pick.id} ms=$prepareMs quality=${prefs.jpegQuality} original_bytes=${pick.size} transfer_bytes=${info.size}")
         HubLog.log("perf stage=correlate id=${entry.id} media=${pick.id}")
         HubLog.log("perf stage=digest id=${entry.id} ms=$digestMs bytes=${info.size}")
@@ -168,6 +190,7 @@ class HubService : Service() {
 
     private fun restartServer() {
         HubLog.log("hub 无响应，重启监听")
+        eventStream.closeActive()
         server?.stop()
         server = null
         running = false
@@ -205,6 +228,7 @@ class HubService : Service() {
             return HttpResponse.json(401, JSONObject().put("error", "unauthorized").toString())
         }
         return when {
+            request.method == "GET" && request.path == "/api/v1/events" -> eventStream()
             request.method == "GET" && request.path == "/api/v1/items" -> items(request)
             request.method == "POST" && request.path == "/api/v1/upload" -> upload(request)
             request.method == "GET" && request.path.startsWith("/api/v1/items/") &&
@@ -242,6 +266,47 @@ class HubService : Service() {
             200,
             JSONObject().put("token", prefs.token).put("port", prefs.port).toString()
         )
+    }
+
+    private fun eventStream(): HttpResponse {
+        val session = eventStream.tryAcquire()
+            ?: return HttpResponse.json(409, JSONObject().put("error", "sse already connected").toString())
+        val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        val releaseOnce = {
+            if (released.compareAndSet(false, true)) eventStream.release(session)
+        }
+        return HttpResponse.events(onClose = { releaseOnce() }) { output ->
+            try {
+                output.write(": connected\n\n".toByteArray(StandardCharsets.UTF_8))
+                output.flush()
+                var nextHeartbeat = SystemClock.elapsedRealtime() + SSE_HEARTBEAT_MS
+                while (running && !Thread.currentThread().isInterrupted) {
+                    val waitMs = (nextHeartbeat - SystemClock.elapsedRealtime()).coerceIn(0L, 1000L)
+                    val seq = try {
+                        session.poll(waitMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (seq != null) {
+                        output.write("event: item\ndata: {\"seq\":$seq}\n\n".toByteArray(StandardCharsets.UTF_8))
+                        output.flush()
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (now >= nextHeartbeat) {
+                        output.write(
+                            "event: heartbeat\ndata: {\"time\":${System.currentTimeMillis()}}\n\n"
+                                .toByteArray(StandardCharsets.UTF_8)
+                        )
+                        output.flush()
+                        nextHeartbeat = now + SSE_HEARTBEAT_MS
+                    }
+                }
+            } catch (_: Throwable) {
+                // 客户端关闭或服务停止：交给 finally 释放唯一连接占位
+            } finally {
+                releaseOnce()
+            }
+        }
     }
 
     private fun items(request: HttpRequest): HttpResponse {

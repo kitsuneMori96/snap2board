@@ -42,6 +42,10 @@ class ItemStore(context: Context) {
     private val items = mutableListOf<Entry>()
     private var nextSeq = 1L
 
+    /** 条目持久化成功后回调，用来通知 SSE 消费者；回调里不要做重活。 */
+    @Volatile
+    var onAdded: ((Entry) -> Unit)? = null
+
     init {
         load()
         cleanupTranscodes()
@@ -67,6 +71,7 @@ class ItemStore(context: Context) {
             removed.forEach(::deleteUnreferencedTranscode)
         }
         save()
+        onAdded?.invoke(entry)
         return entry
     }
 

@@ -30,6 +30,8 @@ class HttpResponse(
     val contentType: String,
     val length: Long,
     val forceClose: Boolean = false,
+    val eventStream: ((OutputStream) -> Unit)? = null,
+    val onClose: (() -> Unit)? = null,
     val writer: (OutputStream) -> Unit
 ) {
     companion object {
@@ -42,7 +44,13 @@ class HttpResponse(
             HttpResponse(code, mime, data.size.toLong()) { it.write(data) }
 
         fun stream(mime: String, length: Long, forceClose: Boolean = false, writer: (OutputStream) -> Unit): HttpResponse =
-            HttpResponse(200, mime, length, forceClose, writer)
+            HttpResponse(200, mime, length, forceClose, writer = writer)
+
+        fun events(onClose: (() -> Unit)? = null, writer: (OutputStream) -> Unit): HttpResponse =
+            HttpResponse(
+                200, "text/event-stream; charset=utf-8", -1L, forceClose = true,
+                eventStream = writer, onClose = onClose, writer = {}
+            )
     }
 }
 
@@ -58,6 +66,9 @@ class MiniHttpServer(private val port: Int, private val handler: (HttpRequest) -
         Thread(runnable, "s2b-conn").apply { isDaemon = true }
     }
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
+    private val eventWorkers = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "s2b-events").apply { isDaemon = true }
+    }
 
     @Volatile
     var running = false
@@ -84,6 +95,7 @@ class MiniHttpServer(private val port: Int, private val handler: (HttpRequest) -
         clients.forEach { runCatching { it.close() } }
         clients.clear()
         workers.shutdownNow()
+        eventWorkers.shutdownNow()
     }
 
     private fun acceptLoop(socket: ServerSocket) {
@@ -114,6 +126,7 @@ class MiniHttpServer(private val port: Int, private val handler: (HttpRequest) -
     }
 
     private fun serve(socket: Socket) {
+        var handedOff = false
         try {
             socket.soTimeout = FIRST_REQUEST_TIMEOUT_MS
             val input = BufferedInputStream(socket.getInputStream())
@@ -161,24 +174,57 @@ class MiniHttpServer(private val port: Int, private val handler: (HttpRequest) -
                     HttpResponse.json(500, "{\"error\":\"internal\"}")
                 }
 
+                if (response.eventStream != null) {
+                    serveEvents(socket, output, response)
+                    handedOff = true
+                    return
+                }
                 var keepAlive = headers["connection"]?.equals("close", ignoreCase = true) != true
                 if (response.forceClose) keepAlive = false
-                writeResponse(output, response, keepAlive)
+                try {
+                    writeResponse(output, response, keepAlive)
+                } finally {
+                    response.onClose?.invoke()
+                }
                 if (!keepAlive) break
                 socket.soTimeout = KEEP_ALIVE_IDLE_MS
             }
         } catch (e: Exception) {
             Log.w("Snap2Board", "serve error: ${e.message}")
         } finally {
-            clients.remove(socket)
-            try {
-                socket.close()
-            } catch (_: Exception) {
+            if (!handedOff) {
+                clients.remove(socket)
+                try { socket.close() } catch (_: Exception) { }
             }
         }
     }
 
+    private fun serveEvents(socket: Socket, output: OutputStream, response: HttpResponse) {
+        val eventWriter = response.eventStream ?: return
+        try {
+            writeEventHeaders(output)
+            eventWorkers.execute {
+                try { eventWriter(output) } catch (_: Exception) {
+                } finally {
+                    response.onClose?.invoke()
+                    clients.remove(socket)
+                    runCatching { socket.close() }
+                }
+            }
+        } catch (t: Throwable) {
+            response.onClose?.invoke()
+            throw t
+        }
+    }
+
+    private fun writeEventHeaders(out: OutputStream) {
+        out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII))
+        out.flush()
+    }
+
     private fun writeResponse(out: OutputStream, response: HttpResponse, keepAlive: Boolean) {
+        // SSE 走 serveEvents 的不定长流式路径，不在这里补 Content-Length
         val head = "HTTP/1.1 ${response.code} ${reason(response.code)}\r\n" +
             "Content-Type: ${response.contentType}\r\n" +
             "Content-Length: ${response.length}\r\n" +

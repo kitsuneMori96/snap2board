@@ -24,8 +24,8 @@ data class MediaPick(
     val capturedAt: Long
 )
 
-/** sha 和字节数必须来自同一次读取，否则索引里的 size 会和哈希对不上。 */
-data class FileDigest(val sha256: String, val size: Long)
+/** sha、字节数和末尾签名必须来自同一次读取，否则索引里的 size 会和哈希对不上。 */
+data class FileDigest(val sha256: String, val size: Long, val tailSignature: String)
 
 private const val TAIL_SIZE = 32
 
@@ -45,6 +45,27 @@ private fun ByteArray.endsWith(suffix: ByteArray): Boolean {
 }
 
 object MediaPicks {
+
+    data class StableWaitOutcome(
+        val size: Long?,
+        val startedAtMs: Long,
+        val lastChangeAtMs: Long?,
+        val releasedAtMs: Long?,
+        val samples: Int,
+        val baselineSize: Long?,
+        val lastSize: Long?,
+        val changeFrom: Long?,
+        val changeTo: Long?
+    )
+
+    private fun tailSignature(tail: ByteArray, total: Long): String {
+        if (total <= 0) return ""
+        val count = minOf(TAIL_SIZE.toLong(), total).toInt()
+        val start = TAIL_SIZE - count
+        return buildString(count * 2) {
+            for (i in start until TAIL_SIZE) append("%02x".format(tail[i]))
+        }
+    }
 
     private val BASE_PROJECTION = arrayOf(
         MediaStore.Images.Media._ID,
@@ -207,7 +228,50 @@ object MediaPicks {
             }
         }
         if (!looksComplete(mime, tail, total)) return null
-        return FileDigest(digest.digest().joinToString("") { "%02x".format(it) }, total)
+        return FileDigest(
+            digest.digest().joinToString("") { "%02x".format(it) },
+            total,
+            tailSignature(tail, total)
+        )
+    }
+
+    /**
+     * 早期诊断样本：只在内存中流式算原始文件 SHA 和末尾签名，不落盘也不进入上传路径。
+     * 读取失败返回 null；即使文件尚未写完也照实返回当前样本。
+     */
+    fun sampleInMemory(resolver: ContentResolver, uri: Uri): FileDigest? {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val stream = try {
+            resolver.openInputStream(uri)
+        } catch (t: Throwable) {
+            null
+        } ?: return null
+        var total = 0L
+        val tail = ByteArray(TAIL_SIZE)
+        try {
+            stream.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                    if (read >= TAIL_SIZE) {
+                        System.arraycopy(buffer, read - TAIL_SIZE, tail, 0, TAIL_SIZE)
+                    } else {
+                        System.arraycopy(tail, read, tail, 0, TAIL_SIZE - read)
+                        System.arraycopy(buffer, 0, tail, TAIL_SIZE - read, read)
+                    }
+                    total += read
+                }
+            }
+        } catch (t: Throwable) {
+            return null
+        }
+        return FileDigest(
+            digest.digest().joinToString("") { "%02x".format(it) },
+            total,
+            tailSignature(tail, total)
+        )
     }
 
     private fun looksComplete(mime: String, tail: ByteArray, total: Long): Boolean {
@@ -239,29 +303,91 @@ object MediaPicks {
     /**
      * 魅族相机建完 MediaStore 行后还会继续写好几秒，中间会停顿超过 400ms，
      * 所以要求大小连续静默 1.5s 才算写完（1.5s 内增量读 6 次）。
+     * 诊断字段只记录原判据的采样/放行时刻，放行保护本身保持不变。
      */
-    fun awaitStableSize(context: Context, uri: Uri, timeoutMs: Long = 20000L): Long? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+    fun awaitStableSizeDetailed(
+        context: Context,
+        uri: Uri,
+        timeoutMs: Long = 20000L,
+        baselineSize: Long? = null
+    ): StableWaitOutcome {
+        val startedAt = SystemClock.elapsedRealtime()
+        val deadline = startedAt + timeoutMs
         var last = -1L
         var repeats = 0
+        var samples = 0
+        var lastObserved: Long? = null
+        var observedBefore: Long? = baselineSize?.takeIf { it > 0L }
+        var lastChangeAt: Long? = null
+        var changeFrom: Long? = null
+        var changeTo: Long? = null
         while (true) {
+            val now = SystemClock.elapsedRealtime()
             val size = statSize(context, uri) ?: -1L
+            samples++
             if (size > 0 && size == last) {
                 repeats++
             } else {
                 repeats = 0
             }
-            if (size > 0) last = size
-            if (repeats >= STABLE_REPEATS) return size
-            if (SystemClock.elapsedRealtime() >= deadline) return null
+            if (size > 0) {
+                // 首次采样只建立基准；连续采样间或跨重试的差异才算“采样发现长度变化”
+                if (observedBefore != null && observedBefore != size) {
+                    lastChangeAt = now
+                    changeFrom = observedBefore
+                    changeTo = size
+                }
+                observedBefore = size
+                lastObserved = size
+                last = size
+            }
+            if (repeats >= STABLE_REPEATS) {
+                return StableWaitOutcome(
+                    size = size,
+                    startedAtMs = startedAt,
+                    lastChangeAtMs = lastChangeAt,
+                    releasedAtMs = SystemClock.elapsedRealtime(),
+                    samples = samples,
+                    baselineSize = baselineSize,
+                    lastSize = lastObserved,
+                    changeFrom = changeFrom,
+                    changeTo = changeTo
+                )
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                return StableWaitOutcome(
+                    size = null,
+                    startedAtMs = startedAt,
+                    lastChangeAtMs = lastChangeAt,
+                    releasedAtMs = null,
+                    samples = samples,
+                    baselineSize = baselineSize,
+                    lastSize = lastObserved,
+                    changeFrom = changeFrom,
+                    changeTo = changeTo
+                )
+            }
             try {
                 Thread.sleep(STABLE_INTERVAL_MS)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
-                return null
+                return StableWaitOutcome(
+                    size = null,
+                    startedAtMs = startedAt,
+                    lastChangeAtMs = lastChangeAt,
+                    releasedAtMs = null,
+                    samples = samples,
+                    baselineSize = baselineSize,
+                    lastSize = lastObserved,
+                    changeFrom = changeFrom,
+                    changeTo = changeTo
+                )
             }
         }
     }
+
+    fun awaitStableSize(context: Context, uri: Uri, timeoutMs: Long = 20000L): Long? =
+        awaitStableSizeDetailed(context, uri, timeoutMs).size
 
     private const val STABLE_INTERVAL_MS = 250L
     private const val STABLE_REPEATS = 5

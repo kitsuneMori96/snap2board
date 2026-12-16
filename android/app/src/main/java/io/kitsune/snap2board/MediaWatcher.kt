@@ -99,20 +99,44 @@ class MediaWatcher(
             var failed = 0
             var blocked = false
             for (pick in picks) {
+                MediaReadDiag.onDiscovered(pick)
                 // 行还在但文件已删/读不到：别为它耗满超时，直接跳过
-                if (MediaPicks.statSize(context, pick.uri) == null) {
+                val readableAt = android.os.SystemClock.elapsedRealtime()
+                val statBytes = MediaPicks.statSize(context, pick.uri)
+                if (statBytes == null) {
                     HubLog.log("${pick.name} 源文件已不可读，跳过")
+                    MediaReadDiag.onUnreadable(pick, "source_unreadable")
                     continue
                 }
+                // 首次可读时仅在内存里采一次早期原始样本摘要/末尾签名，不落盘也不上传
+                if (MediaReadDiag.shouldSampleEarly(pick.id)) {
+                    val early = try {
+                        MediaPicks.sampleInMemory(context.contentResolver, pick.uri)
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    MediaReadDiag.recordEarlyReadable(pick, readableAt, statBytes, early)
+                }
                 // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
-                val stableStarted = android.os.SystemClock.elapsedRealtime()
-                val stableSize = MediaPicks.awaitStableSize(context, pick.uri)
-                HubLog.log("perf stage=stable_wait media=${pick.id} ms=${android.os.SystemClock.elapsedRealtime() - stableStarted} bytes=${stableSize ?: 0}")
+                val outcome = MediaPicks.awaitStableSizeDetailed(
+                    context, pick.uri,
+                    baselineSize = MediaReadDiag.baselineSize(pick.id)
+                )
+                MediaReadDiag.onStableWait(pick, outcome)
+                val stableSize = outcome.size
+                val stableMs = (outcome.releasedAtMs ?: android.os.SystemClock.elapsedRealtime()) - outcome.startedAtMs
+                HubLog.log("perf stage=stable_wait media=${pick.id} ms=$stableMs bytes=${stableSize ?: 0}")
                 if (stableSize == null) {
                     val tries = (attempts[pick.id] ?: 0) + 1
-                    if (tries >= MAX_ATTEMPTS) {
+                    val willRetry = tries < MAX_ATTEMPTS
+                    MediaReadDiag.onRetry(
+                        pick, tries, MAX_ATTEMPTS, willRetry, "stable_wait_timeout",
+                        pick.size, outcome.lastSize
+                    )
+                    if (!willRetry) {
                         attempts.remove(pick.id)
                         failed++
+                        MediaReadDiag.onAbandoned(pick, "stable_wait_timeout", tries)
                         HubLog.log("${pick.name} 写入迟迟不结束，跳过")
                         continue
                     }
@@ -122,18 +146,26 @@ class MediaWatcher(
                     retryLater()
                     break
                 }
+                MediaReadDiag.beginCapture(pick)
                 val ok = try {
                     onPick(pick.copy(size = stableSize))
                 } catch (t: Throwable) {
                     failed++
                     HubLog.log("处理 ${pick.name} 失败: ${t.message}")
+                    MediaReadDiag.onCaptureRejected(pick, "on_pick_exception", stableSize)
                     false
                 }
                 if (!ok) {
                     val tries = (attempts[pick.id] ?: 0) + 1
-                    if (tries >= MAX_ATTEMPTS) {
+                    val willRetry = tries < MAX_ATTEMPTS
+                    MediaReadDiag.onRetry(
+                        pick, tries, MAX_ATTEMPTS, willRetry, "capture_not_ready",
+                        stableSize, MediaReadDiag.observedBytesOnReject(pick.id)
+                    )
+                    if (!willRetry) {
                         attempts.remove(pick.id)
                         failed++
+                        MediaReadDiag.onAbandoned(pick, "capture_not_ready", tries)
                         HubLog.log("${pick.name} 多次读取不完整，跳过")
                         continue
                     }
