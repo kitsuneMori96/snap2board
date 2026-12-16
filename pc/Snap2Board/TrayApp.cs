@@ -399,9 +399,11 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         List<HubItem> items;
+        var indexStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             items = await _hub.ItemsSinceAsync(_host, _config.Port, _config.Token, _config.Cursor, ct);
+            AppLog.Info($"perf stage=index cursor={_config.Cursor} items={items.Count} ms={System.Diagnostics.Stopwatch.GetElapsedTime(indexStarted).TotalMilliseconds:F0}");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -435,6 +437,7 @@ internal sealed class TrayApp : ApplicationContext
             // 断线补课时不再追太久以前拍的图，只补 5 分钟内的
             if (item.CapturedAt > 0 && nowMs - item.CapturedAt > CatchUpMaxAgeMs)
             {
+                AppLog.Info($"perf stage=terminal id={item.Id} seq={item.Seq} reason=expired captured_age_ms={nowMs - item.CapturedAt}");
                 expired++;
                 if (expiredMinSeq == 0) expiredMinSeq = item.Seq;
                 expiredMaxSeq = item.Seq;
@@ -514,7 +517,10 @@ internal sealed class TrayApp : ApplicationContext
                 var attempts = pendingBefore.TryGetValue(item.Id, out var prev) ? prev.Attempts : 0;
                 try
                 {
+                    var downloadStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    AppLog.Info($"perf stage=discovered id={item.Id} seq={item.Seq} captured_age_ms={(item.CapturedAt > 0 ? nowMs - item.CapturedAt : -1)} bytes={item.Size}");
                     var (path, sha) = await EnsureFileAsync(item, token);
+                    AppLog.Info($"perf stage=download_verify id={item.Id} seq={item.Seq} ms={System.Diagnostics.Stopwatch.GetElapsedTime(downloadStarted).TotalMilliseconds:F0} bytes={new FileInfo(path).Length} sha_ok={item.Sha256.Length == 0 || sha == item.Sha256}");
                     AppLog.Info($"拉取 #{item.Seq} {item.Name} ({item.Size} bytes) -> {path}");
 
                     var entry = new HistoryEntry(
@@ -527,7 +533,7 @@ internal sealed class TrayApp : ApplicationContext
                         results.Add(entry);
                     }
                     // 并入当前连拍组：图片槽保持最新一张，文件列表带上整组页面
-                    var primary = AddToBurstAndWrite(entry);
+                    var primary = AddToBurstAndWrite(entry, item.Id);
                     if (primary != null)
                     {
                         lock (stateGate)
@@ -859,7 +865,7 @@ internal sealed class TrayApp : ApplicationContext
     /// 图片槽永远是组内 seq 最大（最新）的一张，文件列表带上整组页面。
     /// 返回实际写入的组内最新一张；旧补课图不会覆盖更新的剪贴板。
     /// </summary>
-    private BurstEntry? AddToBurstAndWrite(HistoryEntry entry)
+    private BurstEntry? AddToBurstAndWrite(HistoryEntry entry, string correlationId)
     {
         var captured = entry.CapturedAt > 0
             ? entry.CapturedAt
@@ -900,7 +906,7 @@ internal sealed class TrayApp : ApplicationContext
                 .ToArray();
         }
 
-        ClipboardWriter.Write(paths, primary.Path, primary.Mime);
+        ClipboardWriter.Write(paths, primary.Path, primary.Mime, correlationId);
         AppLog.Info($"剪贴板写入 #{primary.Seq} {primary.Name}（本组 {paths.Length} 张）");
         return primary;
     }

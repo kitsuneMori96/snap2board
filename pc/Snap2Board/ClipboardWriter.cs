@@ -85,18 +85,18 @@ internal static class ClipboardWriter
     /// 图片槽只放 primary（最新一张，兼容所有 AI 站）；
     /// CF_HDROP 放整组文件，支持多文件粘贴的应用可一次带上多页题目。
     /// </summary>
-    public static void Write(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime)
+    public static void Write(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime, string correlationId = "")
     {
         Init();
         var paths = dropPaths.ToArray();
         if (Environment.CurrentManagedThreadId == _uiThread)
         {
-            Apply(paths, primaryPath, primaryMime);
+            Apply(paths, primaryPath, primaryMime, correlationId);
             return;
         }
         try
         {
-            _owner!.BeginInvoke(new Action(() => Apply(paths, primaryPath, primaryMime)));
+            _owner!.BeginInvoke(new Action(() => Apply(paths, primaryPath, primaryMime, correlationId)));
         }
         catch (Exception ex)
         {
@@ -132,8 +132,9 @@ internal static class ClipboardWriter
         }
     }
 
-    private static void Apply(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime)
+    private static void Apply(IReadOnlyList<string> dropPaths, string primaryPath, string primaryMime, string correlationId)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var drop = BuildDrop(dropPaths);
         var fileNameW = BuildText(primaryPath, unicode: true);
         var fileName = BuildText(primaryPath, unicode: false);
@@ -170,6 +171,7 @@ internal static class ClipboardWriter
         }
 
         _lastSequence = GetClipboardSequenceNumber();
+        AppLog.Info($"perf stage=clipboard_register id={correlationId} files={dropPaths.Count} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
         AppLog.Info($"剪贴板已登记: {Path.GetFileName(primaryPath)}（延迟渲染，文件 {dropPaths.Count} 个）");
     }
 

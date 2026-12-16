@@ -105,7 +105,9 @@ class MediaWatcher(
                     continue
                 }
                 // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
+                val stableStarted = android.os.SystemClock.elapsedRealtime()
                 val stableSize = MediaPicks.awaitStableSize(context, pick.uri)
+                HubLog.log("perf stage=stable_wait media=${pick.id} ms=${android.os.SystemClock.elapsedRealtime() - stableStarted} bytes=${stableSize ?: 0}")
                 if (stableSize == null) {
                     val tries = (attempts[pick.id] ?: 0) + 1
                     if (tries >= MAX_ATTEMPTS) {

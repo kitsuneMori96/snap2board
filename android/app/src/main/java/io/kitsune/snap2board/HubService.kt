@@ -53,6 +53,7 @@ class HubService : Service() {
         super.onCreate()
         prefs = Prefs(this)
         store = ItemStore(this)
+        HubLog.initialize(filesDir)
         createChannel()
         val notification = buildNotification("正在启动")
         if (Build.VERSION.SDK_INT >= 29) {
@@ -100,13 +101,17 @@ class HubService : Service() {
 
     /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
     private fun autoCapture(pick: MediaPick): Boolean {
+        val prepareStarted = SystemClock.elapsedRealtime()
         val prepared = try {
             MediaPicks.prepareForTransfer(this, pick, prefs.jpegQuality)
         } catch (t: Throwable) {
             HubLog.log("准备传输图片失败 ${pick.name}: ${t.message}")
             return false
         }
+        val prepareMs = SystemClock.elapsedRealtime() - prepareStarted
+        val digestStarted = SystemClock.elapsedRealtime()
         val info = MediaPicks.digest(contentResolver, prepared.uri, prepared.mime)
+        val digestMs = SystemClock.elapsedRealtime() - digestStarted
         if (info == null) {
             HubLog.log("自动读取不完整，稍后重试: ${pick.name}")
             return false
@@ -120,6 +125,10 @@ class HubService : Service() {
             return true
         }
         val entry = store.add(prepared.copy(size = info.size), info.sha256)
+        HubLog.log("perf stage=prepare media=${pick.id} ms=$prepareMs quality=${prefs.jpegQuality} original_bytes=${pick.size} transfer_bytes=${info.size}")
+        HubLog.log("perf stage=correlate id=${entry.id} media=${pick.id}")
+        HubLog.log("perf stage=digest id=${entry.id} ms=$digestMs bytes=${info.size}")
+        HubLog.log("perf stage=visible id=${entry.id} seq=${entry.seq} at=${System.currentTimeMillis()} captured_at=${entry.capturedAt}")
         HubLog.log("自动入队 #${entry.seq} ${entry.name} (${info.size} bytes)")
         notify("已自动发送 #${entry.seq}")
         return true
