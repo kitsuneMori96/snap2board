@@ -126,8 +126,12 @@ object MediaPicks {
         val tmp = File(directory, "${pick.id}_$quality.tmp")
         if (!output.exists() || output.length() == 0L) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(pick.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val boundsStream = context.contentResolver.openInputStream(pick.uri)
                 ?: throw IllegalStateException("无法读取图片")
+            boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                throw IllegalStateException("无法读取图片尺寸")
+            }
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 3000) sample *= 2
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
