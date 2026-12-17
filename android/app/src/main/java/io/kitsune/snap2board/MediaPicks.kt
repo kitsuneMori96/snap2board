@@ -28,7 +28,8 @@ data class MediaPick(
     val size: Long,
     val capturedAt: Long,
     val relativePath: String = "",
-    val dateTaken: Long = 0L
+    val dateTaken: Long = 0L,
+    val dateAddedSec: Long = 0L
 )
 
 /** sha、字节数和末尾签名必须来自同一次读取，否则索引里的 size 会和哈希对不上。 */
@@ -296,26 +297,21 @@ object MediaPicks {
         return null
     }
 
-    /** 只返回 _id 大于水位、仍在白名单目录里的图片，按最新 _id 优先。 */
-    fun queryNew(
-        context: Context,
-        scanAfterId: Long,
-        watermarkId: Long,
-        recentlyAddedAfterSec: Long
-    ): List<MediaPick> {
-        val projection = BASE_PROJECTION
+    /** 复合时间检查点查询，短暂回看窗口用于补捞延迟出现的 MediaStore 行。 */
+    fun queryNew(context: Context, checkpoint: MediaCheckpoint, lookbackSec: Long): List<MediaPick> {
         val selection = buildString {
-            append("${MediaStore.Images.Media._ID} > ?")
-            append(" AND (${MediaStore.Images.Media._ID} > ? OR ${MediaStore.Images.Media.DATE_ADDED} >= ?)")
+            append("(${MediaStore.Images.Media.DATE_ADDED} > ? OR ")
+            append("(${MediaStore.Images.Media.DATE_ADDED} = ? AND ${MediaStore.Images.Media._ID} > ?) OR ")
+            append("${MediaStore.Images.Media.DATE_ADDED} >= ?)")
             append(" AND (${MediaStore.MediaColumns.IS_PENDING} = 0 OR ${MediaStore.MediaColumns.IS_PENDING} IS NULL)")
             append(" AND (${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)")
             append(" AND (${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} IS NULL OR ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} != ?)")
         }
         val args = arrayOf(
-            scanAfterId.toString(),
-            watermarkId.toString(),
-            recentlyAddedAfterSec.toString(),
-            // 魅族相机把照片直接落在 DCIM/ 根目录（P2026….jpg），不是 DCIM/Camera/
+            checkpoint.dateAddedSec.toString(),
+            checkpoint.dateAddedSec.toString(),
+            checkpoint.id.toString(),
+            (checkpoint.dateAddedSec - lookbackSec).coerceAtLeast(0L).toString(),
             "DCIM/%",
             "%/Screenshots/%",
             context.packageName
@@ -323,29 +319,34 @@ object MediaPicks {
         val result = mutableListOf<MediaPick>()
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
+            BASE_PROJECTION,
             selection,
             args,
-            "${MediaStore.Images.Media._ID} DESC"
+            "${MediaStore.Images.Media.DATE_ADDED} ASC, ${MediaStore.Images.Media._ID} ASC"
         )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                result.add(read(cursor))
-            }
+            while (cursor.moveToNext()) result.add(read(cursor))
         }
         return result
     }
 
-    fun maxId(context: Context): Long {
+    fun latestCheckpoint(context: Context, atMostId: Long? = null): MediaCheckpoint? {
+        val selection = atMostId?.let { "${MediaStore.Images.Media._ID} <= ?" }
+        val args = atMostId?.let { arrayOf(it.toString()) }
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Images.Media._ID),
-            null,
-            null,
-            "${MediaStore.Images.Media._ID} DESC"
+            arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED),
+            selection,
+            args,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
         )?.use { cursor ->
-            if (cursor.moveToFirst()) return cursor.getLong(0)
+            if (cursor.moveToFirst()) {
+                return MediaCheckpoint(
+                    if (cursor.isNull(1)) 0L else cursor.getLong(1),
+                    cursor.getLong(0)
+                )
+            }
         }
-        return 0L
+        return null
     }
 
     fun sha256(data: ByteArray): String =
@@ -674,10 +675,10 @@ object MediaPicks {
         val mime = cursor.getString(2) ?: "image/jpeg"
         val size = cursor.getLong(3)
         val taken = if (cursor.isNull(4)) 0L else cursor.getLong(4)
-        val added = cursor.getLong(5)
+        val added = if (cursor.isNull(5)) 0L else cursor.getLong(5)
         val relativePath = cursor.getString(6) ?: ""
         val capturedAt = if (taken > 0) taken else added * 1000
         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-        return MediaPick(id, uri, name, mime, size, capturedAt, relativePath, taken)
+        return MediaPick(id, uri, name, mime, size, capturedAt, relativePath, taken, added)
     }
 }

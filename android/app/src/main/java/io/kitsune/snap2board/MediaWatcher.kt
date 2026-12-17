@@ -37,6 +37,7 @@ class MediaWatcher(
     @Volatile private var started = false
     private val attempts = mutableMapOf<Long, Int>()
     private val resolved = mutableSetOf<Long>()
+    private val acceptedIds = LinkedHashMap<Long, Long>()
     private val sameShotEnqueued = LinkedHashMap<String, Long>()
 
     fun start() {
@@ -46,10 +47,17 @@ class MediaWatcher(
                 HubLog.log("自动监听未启动：缺少相册读取权限")
                 return
             }
-            if (prefs.mediaWatermark < 0) {
-                val max = MediaPicks.maxId(context)
-                prefs.mediaWatermark = max
-                HubLog.log("首次启动：水位顶到 $max，历史图片不上传")
+            if (prefs.mediaCheckpoint == null) {
+                val legacy = prefs.legacyMediaWatermark
+                val checkpoint = if (legacy >= 0) {
+                    MediaPicks.latestCheckpoint(context, legacy)
+                } else {
+                    MediaPicks.latestCheckpoint(context)
+                } ?: MediaCheckpoint(0L, 0L)
+                prefs.setMediaCheckpoint(checkpoint)
+                HubLog.log(
+                    "初始化复合检查点：date_added=${checkpoint.dateAddedSec} id=${checkpoint.id}，历史图片不上传"
+                )
             }
             scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "s2b-watch").apply { isDaemon = true }
@@ -76,7 +84,10 @@ class MediaWatcher(
                 }
             }.also { it.startWatching() }
             started = true
-            HubLog.log("自动监听已开启，水位=${prefs.mediaWatermark}")
+            val checkpoint = prefs.mediaCheckpoint ?: MediaCheckpoint(0L, 0L)
+            HubLog.log(
+                "自动监听已开启，检查点 date_added=${checkpoint.dateAddedSec} id=${checkpoint.id}"
+            )
             scheduleDrain()
         }
     }
@@ -148,6 +159,35 @@ class MediaWatcher(
         synchronized(lock) { resolved.clear() }
     }
 
+    private fun isAccepted(id: Long): Boolean = prefs.hasAcceptedMediaId(id) || synchronized(lock) {
+        pruneAcceptedLocked()
+        acceptedIds.containsKey(id)
+    }
+
+    private fun markAccepted(id: Long) {
+        prefs.markAcceptedMediaId(id)
+        synchronized(lock) {
+            acceptedIds.remove(id)
+            acceptedIds[id] = SystemClock.elapsedRealtime()
+            pruneAcceptedLocked()
+        }
+    }
+
+    private fun pruneAcceptedLocked() {
+        val now = SystemClock.elapsedRealtime()
+        val iterator = acceptedIds.entries.iterator()
+        while (iterator.hasNext()) {
+            if (now - iterator.next().value > ACCEPTED_ID_TTL_MS) iterator.remove()
+        }
+        while (acceptedIds.size > ACCEPTED_ID_MAX) {
+            val oldest = acceptedIds.keys.iterator()
+            if (oldest.hasNext()) {
+                oldest.next()
+                oldest.remove()
+            }
+        }
+    }
+
     private fun isSameShotEnqueued(key: String): Boolean = synchronized(lock) {
         pruneSameShotLocked()
         sameShotEnqueued.containsKey(key)
@@ -179,24 +219,19 @@ class MediaWatcher(
     private fun drain() {
         if (!started) return
         try {
-            val since = prefs.mediaWatermark
-            val picks = MediaPicks.queryNew(
-                context,
-                (since - ID_LOOKBACK).coerceAtLeast(0L),
-                since,
-                System.currentTimeMillis() / 1000 - LATE_ROW_WINDOW_SEC
-            ).sortedBy { it.id }
+            val checkpoint = prefs.mediaCheckpoint ?: return
+            val picks = MediaPicks.queryNew(context, checkpoint, LATE_ROW_WINDOW_SEC)
             if (picks.isEmpty()) return
             var queued = 0
             var failed = 0
             var unresolved = false
             for (pick in picks) {
-                if (pick.id <= since && !isResolved(pick.id)) {
-                    if (keyAlreadyEnqueued(pick)) {
-                        markResolved(pick.id)
-                        continue
-                    }
-                } else if (isResolved(pick.id)) continue
+                if (isAccepted(pick.id)) {
+                    MediaReadDiag.onSkipped(pick, "media_id_already_accepted")
+                    markResolved(pick.id)
+                    continue
+                }
+                if (isResolved(pick.id)) continue
                 MediaReadDiag.onDiscovered(pick)
                 val key = MediaPicks.sameShotKey(pick)
                 fun onFailure(reason: String, observed: Long?) {
@@ -231,6 +266,7 @@ class MediaWatcher(
                 if (key != null && isSameShotEnqueued(key)) {
                     HubLog.log("跳过同拍副本: ${pick.name}")
                     MediaReadDiag.onSkipped(pick, "same_shot")
+                    markAccepted(pick.id)
                     markResolved(pick.id)
                     continue
                 }
@@ -261,17 +297,25 @@ class MediaWatcher(
                     continue
                 }
                 attempts.remove(pick.id)
+                markAccepted(pick.id)
                 if (key != null) markSameShotEnqueued(key)
                 markResolved(pick.id)
                 queued++
             }
             if (!unresolved) {
-                val watermark = picks.maxOf { it.id }
-                if (watermark > since) prefs.mediaWatermark = watermark
+                val latest = picks.maxWithOrNull(compareBy<MediaPick> { it.dateAddedSec }.thenBy { it.id })
+                if (latest != null) {
+                    val next = MediaCheckpoint(latest.dateAddedSec, latest.id)
+                    if (next > checkpoint) prefs.setMediaCheckpoint(next)
+                }
                 clearResolved()
-                synchronized(lock) { attempts.keys.removeAll { it <= watermark } }
+                synchronized(lock) { attempts.keys.removeAll { it <= (latest?.id ?: 0L) } }
             }
-            HubLog.log("检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），水位=${prefs.mediaWatermark}")
+            val current = prefs.mediaCheckpoint ?: checkpoint
+            HubLog.log(
+                "检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），" +
+                    "检查点 date_added=${current.dateAddedSec} id=${current.id}"
+            )
         } catch (t: Throwable) {
             HubLog.log("自动监听处理异常: ${t.message}")
         }
@@ -292,8 +336,9 @@ class MediaWatcher(
     companion object {
         private const val SNAPSHOT_RETRY_MS = 400L
         private const val MAX_ATTEMPTS = 12
-        private const val ID_LOOKBACK = 32L
         private const val LATE_ROW_WINDOW_SEC = 30L
+        private const val ACCEPTED_ID_TTL_MS = 10 * 60 * 1000L
+        private const val ACCEPTED_ID_MAX = 256
         private const val SAME_SHOT_TTL_MS = 10 * 60 * 1000L
         private const val SAME_SHOT_MAX = 128
     }
