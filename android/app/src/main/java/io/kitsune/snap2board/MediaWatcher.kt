@@ -6,8 +6,11 @@ import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -22,16 +25,19 @@ class MediaWatcher(
     private val context: Context,
     private val prefs: Prefs,
     private val sampleOriginals: Boolean,
-    private val onPick: (MediaPick) -> Boolean
+    private val onPick: (MediaPick, MediaSnapshot?) -> Boolean
 ) {
     private val lock = Any()
     private var observer: ContentObserver? = null
+    private var directoryObserver: FileObserver? = null
     private var scheduler: ScheduledExecutorService? = null
     private var pending: ScheduledFuture<*>? = null
     private var retryScheduled = false
     private var scheduledTicket: Any? = null
     @Volatile private var started = false
     private val attempts = mutableMapOf<Long, Int>()
+    private val resolved = mutableSetOf<Long>()
+    private val sameShotEnqueued = LinkedHashMap<String, Long>()
 
     fun start() {
         synchronized(lock) {
@@ -49,15 +55,29 @@ class MediaWatcher(
                 Thread(runnable, "s2b-watch").apply { isDaemon = true }
             }
             val contentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-                override fun onChange(selfChange: Boolean) = scheduleDrain()
-                override fun onChange(selfChange: Boolean, uri: Uri?) = scheduleDrain()
+                override fun onChange(selfChange: Boolean) = onMediaStoreChanged()
+                override fun onChange(selfChange: Boolean, uri: Uri?) = onMediaStoreChanged()
             }
             observer = contentObserver
             context.contentResolver.registerContentObserver(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, contentObserver
             )
+            val dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+            directoryObserver = object : FileObserver(
+                dcim,
+                CLOSE_WRITE or MOVED_TO or CREATE
+            ) {
+                override fun onEvent(event: Int, path: String?) {
+                    HubLog.log(
+                        "perf stage=dcim_event event=$event elapsed=${SystemClock.elapsedRealtime()} " +
+                            "at=${System.currentTimeMillis()} name=${path ?: "-"}"
+                    )
+                    scheduleDrain()
+                }
+            }.also { it.startWatching() }
             started = true
             HubLog.log("自动监听已开启，水位=${prefs.mediaWatermark}")
+            scheduleDrain()
         }
     }
 
@@ -70,17 +90,24 @@ class MediaWatcher(
             scheduledTicket = null
             observer?.let { context.contentResolver.unregisterContentObserver(it) }
             observer = null
+            directoryObserver?.stopWatching()
+            directoryObserver = null
             scheduler?.shutdown()
             scheduler = null
             HubLog.log("自动监听已停止")
         }
     }
 
+    private fun onMediaStoreChanged() {
+        HubLog.log("perf stage=mediastore_change elapsed=${SystemClock.elapsedRealtime()} at=${System.currentTimeMillis()}")
+        scheduleDrain()
+    }
+
     private fun scheduleDrain() {
         synchronized(lock) {
             if (!started) return
             if (pending != null && !retryScheduled) return
-            scheduleLocked(DEBOUNCE_MS, retry = false)
+            scheduleLocked(0L, retry = false)
         }
     }
 
@@ -100,11 +127,52 @@ class MediaWatcher(
         }, delayMs, TimeUnit.MILLISECONDS)
     }
 
-    /** 相机写完不一定会再发 onChange，自己排一次重试，避免新图一直卡在水位后。 */
-    private fun retryLater() {
+    /** 未就绪项用短重试；同一时刻只保留一个待执行任务。 */
+    private fun scheduleRetrySoon() {
         synchronized(lock) {
             if (!started) return
-            if (pending == null) scheduleLocked(RETRY_MS, retry = true)
+            scheduleLocked(SNAPSHOT_RETRY_MS, retry = true)
+        }
+    }
+
+    private fun isResolved(id: Long): Boolean = synchronized(lock) { resolved.contains(id) }
+
+    private fun markResolved(id: Long) {
+        synchronized(lock) {
+            resolved.add(id)
+            attempts.remove(id)
+        }
+    }
+
+    private fun clearResolved() {
+        synchronized(lock) { resolved.clear() }
+    }
+
+    private fun isSameShotEnqueued(key: String): Boolean = synchronized(lock) {
+        pruneSameShotLocked()
+        sameShotEnqueued.containsKey(key)
+    }
+
+    private fun markSameShotEnqueued(key: String) {
+        synchronized(lock) {
+            sameShotEnqueued.remove(key)
+            sameShotEnqueued[key] = SystemClock.elapsedRealtime()
+            pruneSameShotLocked()
+        }
+    }
+
+    private fun pruneSameShotLocked() {
+        val now = SystemClock.elapsedRealtime()
+        val iterator = sameShotEnqueued.entries.iterator()
+        while (iterator.hasNext()) {
+            if (now - iterator.next().value > SAME_SHOT_TTL_MS) iterator.remove()
+        }
+        while (sameShotEnqueued.size > SAME_SHOT_MAX) {
+            val oldest = sameShotEnqueued.keys.iterator()
+            if (oldest.hasNext()) {
+                oldest.next()
+                oldest.remove()
+            }
         }
     }
 
@@ -112,97 +180,105 @@ class MediaWatcher(
         if (!started) return
         try {
             val since = prefs.mediaWatermark
-            val picks = MediaPicks.queryNew(context, since)
+            val picks = MediaPicks.queryNew(
+                context,
+                (since - ID_LOOKBACK).coerceAtLeast(0L),
+                since,
+                System.currentTimeMillis() / 1000 - LATE_ROW_WINDOW_SEC
+            ).sortedBy { it.id }
             if (picks.isEmpty()) return
             var queued = 0
             var failed = 0
-            var blocked = false
+            var unresolved = false
             for (pick in picks) {
+                if (pick.id <= since && !isResolved(pick.id)) {
+                    if (keyAlreadyEnqueued(pick)) {
+                        markResolved(pick.id)
+                        continue
+                    }
+                } else if (isResolved(pick.id)) continue
                 MediaReadDiag.onDiscovered(pick)
-                // 行还在但文件已删/读不到：别为它耗满超时，直接跳过
-                val readableAt = android.os.SystemClock.elapsedRealtime()
+                val key = MediaPicks.sameShotKey(pick)
+                fun onFailure(reason: String, observed: Long?) {
+                    val tries = (attempts[pick.id] ?: 0) + 1
+                    val willRetry = tries < MAX_ATTEMPTS
+                    MediaReadDiag.onRetry(pick, tries, MAX_ATTEMPTS, willRetry, reason, pick.size, observed)
+                    if (willRetry) {
+                        attempts[pick.id] = tries
+                        unresolved = true
+                        scheduleRetrySoon()
+                    } else {
+                        attempts.remove(pick.id)
+                        failed++
+                        MediaReadDiag.onAbandoned(pick, reason, tries)
+                        markResolved(pick.id)
+                    }
+                }
+                val readableAt = SystemClock.elapsedRealtime()
                 val statBytes = MediaPicks.statSize(context, pick.uri)
                 if (statBytes == null) {
-                    HubLog.log("${pick.name} 源文件已不可读，跳过")
+                    HubLog.log("${pick.name} 暂不可读，留待下次")
                     MediaReadDiag.onUnreadable(pick, "source_unreadable")
+                    onFailure("source_unreadable", null)
                     continue
                 }
-                // 首次可读时仅在内存里采一次早期原始样本摘要/末尾签名，不落盘也不上传
                 if (MediaReadDiag.shouldSampleEarly(pick.id)) {
                     val early = if (sampleOriginals) {
                         runCatching { MediaPicks.sampleInMemory(context.contentResolver, pick.uri) }.getOrNull()
                     } else null
                     MediaReadDiag.recordEarlyReadable(pick, readableAt, statBytes, early)
                 }
-                // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
-                val outcome = MediaPicks.awaitStableSizeDetailed(
-                    context, pick.uri,
-                    baselineSize = MediaReadDiag.baselineSize(pick.id)
-                )
-                MediaReadDiag.onStableWait(pick, outcome)
-                val stableSize = outcome.size
-                val stableMs = (outcome.releasedAtMs ?: android.os.SystemClock.elapsedRealtime()) - outcome.startedAtMs
-                HubLog.log("perf stage=stable_wait media=${pick.id} ms=$stableMs bytes=${stableSize ?: 0}")
-                if (stableSize == null) {
-                    val tries = (attempts[pick.id] ?: 0) + 1
-                    val willRetry = tries < MAX_ATTEMPTS
-                    MediaReadDiag.onRetry(
-                        pick, tries, MAX_ATTEMPTS, willRetry, "stable_wait_timeout",
-                        pick.size, outcome.lastSize
-                    )
-                    if (!willRetry) {
-                        attempts.remove(pick.id)
-                        failed++
-                        MediaReadDiag.onAbandoned(pick, "stable_wait_timeout", tries)
-                        HubLog.log("${pick.name} 写入迟迟不结束，跳过")
-                        continue
-                    }
-                    attempts[pick.id] = tries
-                    HubLog.log("${pick.name} 仍在写入，留待下次")
-                    blocked = true
-                    retryLater()
-                    break
+                if (key != null && isSameShotEnqueued(key)) {
+                    HubLog.log("跳过同拍副本: ${pick.name}")
+                    MediaReadDiag.onSkipped(pick, "same_shot")
+                    markResolved(pick.id)
+                    continue
+                }
+                val snapshot = try {
+                    MediaPicks.captureSnapshot(context, pick)
+                } catch (t: Throwable) {
+                    HubLog.log("读取 ${pick.name} 失败: ${t.message}")
+                    null
+                }
+                if (snapshot == null) {
+                    HubLog.log("${pick.name} 尚未写完，留待下次")
+                    onFailure("snapshot_incomplete", null)
+                    continue
                 }
                 MediaReadDiag.beginCapture(pick)
                 val ok = try {
-                    onPick(pick.copy(size = stableSize))
+                    onPick(pick.copy(size = snapshot.digest.size), snapshot)
                 } catch (t: Throwable) {
-                    failed++
                     HubLog.log("处理 ${pick.name} 失败: ${t.message}")
-                    MediaReadDiag.onCaptureRejected(pick, "on_pick_exception", stableSize)
-                    false
+                    MediaReadDiag.onCaptureRejected(pick, "on_pick_exception", snapshot.digest.size)
+                    snapshot.discard()
+                    onFailure("on_pick_exception", snapshot.digest.size)
+                    continue
                 }
                 if (!ok) {
-                    val tries = (attempts[pick.id] ?: 0) + 1
-                    val willRetry = tries < MAX_ATTEMPTS
-                    MediaReadDiag.onRetry(
-                        pick, tries, MAX_ATTEMPTS, willRetry, "capture_not_ready",
-                        stableSize, MediaReadDiag.observedBytesOnReject(pick.id)
-                    )
-                    if (!willRetry) {
-                        attempts.remove(pick.id)
-                        failed++
-                        MediaReadDiag.onAbandoned(pick, "capture_not_ready", tries)
-                        HubLog.log("${pick.name} 多次读取不完整，跳过")
-                        continue
-                    }
-                    attempts[pick.id] = tries
-                    blocked = true
-                    retryLater()
-                    break
+                    snapshot.discard()
+                    onFailure("capture_not_ready", snapshot.digest.size)
+                    continue
                 }
                 attempts.remove(pick.id)
+                if (key != null) markSameShotEnqueued(key)
+                markResolved(pick.id)
                 queued++
             }
-            if (!blocked) {
+            if (!unresolved) {
                 val watermark = picks.maxOf { it.id }
                 if (watermark > since) prefs.mediaWatermark = watermark
+                clearResolved()
+                synchronized(lock) { attempts.keys.removeAll { it <= watermark } }
             }
             HubLog.log("检测到 ${picks.size} 张新图（入队 $queued，失败 $failed），水位=${prefs.mediaWatermark}")
         } catch (t: Throwable) {
             HubLog.log("自动监听处理异常: ${t.message}")
         }
     }
+
+    private fun keyAlreadyEnqueued(pick: MediaPick): Boolean =
+        MediaPicks.sameShotKey(pick)?.let(::isSameShotEnqueued) == true
 
     private fun hasMediaPermission(): Boolean {
         val permission = if (Build.VERSION.SDK_INT >= 33) {
@@ -214,8 +290,11 @@ class MediaWatcher(
     }
 
     companion object {
-        private const val DEBOUNCE_MS = 75L
-        private const val RETRY_MS = 2000L
-        private const val MAX_ATTEMPTS = 3
+        private const val SNAPSHOT_RETRY_MS = 400L
+        private const val MAX_ATTEMPTS = 12
+        private const val ID_LOOKBACK = 32L
+        private const val LATE_ROW_WINDOW_SEC = 30L
+        private const val SAME_SHOT_TTL_MS = 10 * 60 * 1000L
+        private const val SAME_SHOT_MAX = 128
     }
 }

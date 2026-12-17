@@ -61,6 +61,9 @@ object MediaReadDiag {
         }
         if (!recorded) return
         HubLog.log(
+            "perf stage=first_readable pick=${pick.id} ms=$readableAtMs bytes=$statBytes"
+        )
+        HubLog.log(
             "diag stage=early_read pick=${pick.id} readable_ms=$readableAtMs " +
                 "stat_bytes=$statBytes sample_bytes=${sample?.size ?: -1L} " +
                 "sample_sha256=${sample?.sha256?.take(12) ?: "-"} sample_tail=${sample?.tailSignature ?: "-"}"
@@ -191,7 +194,6 @@ object MediaReadDiag {
 
     /** 暂时不可读不算终态：保留首次发现时刻，下次水位前重试时仍能沿用同一条时间线。 */
     fun onUnreadable(pick: MediaPick, reason: String) {
-        synchronized(lock) { states.remove(pick.id) }
         HubLog.log("diag stage=unreadable pick=${pick.id} reason=$reason")
     }
 

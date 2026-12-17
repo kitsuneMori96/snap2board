@@ -99,42 +99,60 @@ class HubService : Service() {
     private fun startWatcher() {
         if (watcher == null) {
             val sampleOriginals = filesDir.resolve("media-read-diagnostics").isFile
-            watcher = MediaWatcher(this, prefs, sampleOriginals) { pick -> autoCapture(pick, sampleOriginals) }
+            watcher = MediaWatcher(this, prefs, sampleOriginals) { pick, snapshot ->
+                autoCapture(pick, snapshot, sampleOriginals)
+            }
         }
         watcher?.start()
     }
 
     /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
-    private fun autoCapture(pick: MediaPick, sampleOriginals: Boolean): Boolean {
+    private fun autoCapture(pick: MediaPick, snapshot: MediaSnapshot?, sampleOriginals: Boolean): Boolean {
         val quality = prefs.jpegQuality
-        val sourceInfo = if (sampleOriginals && quality > 0) {
-            val sourceDigestStarted = SystemClock.elapsedRealtime()
-            val info = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
-            HubLog.log(
-                "diag stage=source_reference pick=${pick.id} ms=${SystemClock.elapsedRealtime() - sourceDigestStarted} " +
-                    "bytes=${info?.size ?: -1L} sha256=${info?.sha256?.take(12) ?: "-"} " +
-                    "tail=${info?.tailSignature ?: "-"}"
-            )
-            info
-        } else null
+        val sourceInfo = when {
+            snapshot != null -> snapshot.digest
+            sampleOriginals && quality > 0 -> {
+                val sourceDigestStarted = SystemClock.elapsedRealtime()
+                val info = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
+                HubLog.log(
+                    "diag stage=source_reference pick=${pick.id} ms=${SystemClock.elapsedRealtime() - sourceDigestStarted} " +
+                        "bytes=${info?.size ?: -1L} sha256=${info?.sha256?.take(12) ?: "-"} " +
+                        "tail=${info?.tailSignature ?: "-"}"
+                )
+                info
+            }
+            else -> null
+        }
         val prepareStarted = SystemClock.elapsedRealtime()
         val prepared = try {
-            MediaPicks.prepareForTransfer(this, pick, quality)
+            when {
+                snapshot != null && quality <= 0 -> pick.copy(
+                    uri = snapshot.uri,
+                    size = snapshot.digest.size
+                )
+                snapshot != null -> MediaPicks.prepareForTransfer(
+                    this, pick.copy(uri = snapshot.uri, size = snapshot.digest.size), quality
+                )
+                else -> MediaPicks.prepareForTransfer(this, pick, quality)
+            }
         } catch (t: Throwable) {
             HubLog.log("准备传输图片失败 ${pick.name}: ${t.message}")
             MediaReadDiag.onCaptureRejected(pick, "prepare_failed", pick.size)
+            snapshot?.discard()
             return false
         }
         val prepareMs = SystemClock.elapsedRealtime() - prepareStarted
         val digestStarted = SystemClock.elapsedRealtime()
-        val info = MediaPicks.digest(contentResolver, prepared.uri, prepared.mime)
+        val info = if (snapshot != null && quality <= 0) snapshot.digest else
+            MediaPicks.digest(contentResolver, prepared.uri, prepared.mime)
         val digestMs = SystemClock.elapsedRealtime() - digestStarted
         if (info == null) {
             HubLog.log("自动读取不完整，稍后重试: ${pick.name}")
             MediaReadDiag.onCaptureRejected(pick, "digest_incomplete", pick.size)
+            snapshot?.discard()
             return false
         }
-        if (quality <= 0 && info.size != pick.size) {
+        if (snapshot == null && quality <= 0 && info.size != pick.size) {
             HubLog.log("${pick.name} 读取期间仍在增长（${pick.size}→${info.size}），稍后重试")
             MediaReadDiag.onCaptureRejected(pick, "size_changed_during_capture", pick.size, info.size)
             return false
@@ -143,15 +161,17 @@ class HubService : Service() {
         if (store.hasSha(info.sha256)) {
             HubLog.log("跳过重复: ${pick.name}")
             MediaReadDiag.onSkipped(pick, "duplicate")
+            snapshot?.discard()
             return true
         }
         val entry = store.add(prepared.copy(size = info.size), info.sha256)
+        if (quality > 0) snapshot?.discard()
         val originalInfo = sourceInfo ?: if (quality <= 0) info else null
         MediaReadDiag.onAccepted(pick, originalInfo, info)
         HubLog.log("perf stage=prepare media=${pick.id} ms=$prepareMs quality=$quality original_bytes=${pick.size} transfer_bytes=${info.size}")
         HubLog.log("perf stage=correlate id=${entry.id} media=${pick.id}")
         HubLog.log("perf stage=digest id=${entry.id} ms=$digestMs bytes=${info.size}")
-        HubLog.log("perf stage=visible id=${entry.id} seq=${entry.seq} at=${System.currentTimeMillis()} captured_at=${entry.capturedAt}")
+        HubLog.log("perf stage=visible id=${entry.id} seq=${entry.seq} ms=${SystemClock.elapsedRealtime()} at=${System.currentTimeMillis()} captured_at=${entry.capturedAt}")
         HubLog.log("自动入队 #${entry.seq} ${entry.name} (${info.size} bytes)")
         notify("已自动发送 #${entry.seq}")
         return true

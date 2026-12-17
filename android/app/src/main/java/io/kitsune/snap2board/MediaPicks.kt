@@ -11,8 +11,13 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 
 data class MediaPick(
@@ -21,15 +26,30 @@ data class MediaPick(
     val name: String,
     val mime: String,
     val size: Long,
-    val capturedAt: Long
+    val capturedAt: Long,
+    val relativePath: String = "",
+    val dateTaken: Long = 0L
 )
 
 /** sha、字节数和末尾签名必须来自同一次读取，否则索引里的 size 会和哈希对不上。 */
 data class FileDigest(val sha256: String, val size: Long, val tailSignature: String)
 
+/** 一次读取得到的不可变 app-private 副本；quality<=0 时直接以它入队。 */
+data class MediaSnapshot(
+    val uri: Uri,
+    val file: File,
+    val digest: FileDigest
+) {
+    fun discard() {
+        runCatching { file.delete() }
+    }
+}
+
 private const val TAIL_SIZE = 32
+private const val SNAPSHOT_BUFFER = 64 * 1024
 
 private val JPEG_END = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+private val SOF_MARKERS = setOf(0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
 
 // 魅族相机在 JPEG 末尾追加一张 PNG（水印/缩略图），所以 JPEG 也可能以 IEND 结尾
 private val PNG_END = byteArrayOf(
@@ -42,6 +62,167 @@ private fun ByteArray.endsWith(suffix: ByteArray): Boolean {
         if (this[size - suffix.size + i] != suffix[i]) return false
     }
     return true
+}
+
+/** 读一次同时落盘、算 SHA、记录末尾签名；JPEG 解析器只消费到主图 EOI。 */
+private class CaptureInputStream(
+    input: InputStream,
+    private val output: OutputStream?,
+    private val digest: MessageDigest
+) : FilterInputStream(input) {
+    private val buffer = ByteArray(SNAPSHOT_BUFFER)
+    private val single = ByteArray(1)
+    private val tail = ByteArray(TAIL_SIZE)
+    private var buffered = 0
+    var total = 0L
+        private set
+
+    override fun read(): Int {
+        val value = super.read()
+        if (value >= 0) {
+            single[0] = value.toByte()
+            consume(single, 0, 1)
+        }
+        return value
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val read = super.read(b, off, len)
+        if (read > 0) consume(b, off, read)
+        return read
+    }
+
+    private fun consume(b: ByteArray, off: Int, len: Int) {
+        var offset = off
+        var remaining = len
+        while (remaining > 0) {
+            val count = minOf(remaining, buffer.size - buffered)
+            System.arraycopy(b, offset, buffer, buffered, count)
+            buffered += count
+            total += count
+            offset += count
+            remaining -= count
+            if (buffered == buffer.size) flushBuffer()
+        }
+    }
+
+    private fun flushBuffer() {
+        if (buffered == 0) return
+        digest.update(buffer, 0, buffered)
+        output?.write(buffer, 0, buffered)
+        if (buffered >= TAIL_SIZE) {
+            System.arraycopy(buffer, buffered - TAIL_SIZE, tail, 0, TAIL_SIZE)
+        } else {
+            System.arraycopy(tail, buffered, tail, 0, TAIL_SIZE - buffered)
+            System.arraycopy(buffer, 0, tail, TAIL_SIZE - buffered, buffered)
+        }
+        buffered = 0
+    }
+
+    fun flush() = flushBuffer()
+
+    fun tail(): ByteArray = tail.copyOf()
+}
+
+/**
+ * 流式走完主图 JPEG 结构：跳过 APP/EXIF 段（缩略图的 EOI 不会被误判），
+ * 支持多扫描渐进 JPEG、RST 标记和 EOI 之后的尾随数据。
+ */
+private class JpegMainScanner(private val input: InputStream) {
+
+    fun scanMain(): Boolean {
+        if (readByte() != 0xFF || readByte() != 0xD8) return false
+        var sawFrame = false
+        var sawScan = false
+        var inEntropy = false
+        while (true) {
+            val marker = if (inEntropy) scanEntropyMarker() else readMarker()
+            if (marker == null) return false
+            when (marker) {
+                0xD9 -> return sawFrame && sawScan
+                0xD8 -> return false
+                0xDA -> {
+                    if (!sawFrame || !skipSegment(marker)) return false
+                    sawScan = true
+                    inEntropy = true
+                }
+                0x01, in 0xD0..0xD7 -> inEntropy = false
+                else -> {
+                    if (!skipSegment(marker)) return false
+                    if (marker in SOF_MARKERS) sawFrame = true
+                    inEntropy = false
+                }
+            }
+        }
+    }
+
+    private fun readByte(): Int = input.read()
+
+    private fun readMarker(): Int? {
+        if (readByte() != 0xFF) return null
+        var marker = readByte()
+        while (marker == 0xFF) marker = readByte()
+        if (marker < 0 || marker == 0x00) return null
+        return marker
+    }
+
+    private fun scanEntropyMarker(): Int? {
+        while (true) {
+            val value = readByte()
+            if (value < 0) return null
+            if (value != 0xFF) continue
+            var marker = readByte()
+            if (marker < 0) return null
+            while (marker == 0xFF) {
+                marker = readByte()
+                if (marker < 0) return null
+            }
+            when {
+                marker == 0x00 -> continue
+                marker in 0xD0..0xD7 -> continue
+                marker == 0xD8 -> return null
+                else -> return marker
+            }
+        }
+    }
+
+    private fun skipSegment(marker: Int): Boolean {
+        val high = readByte()
+        val low = readByte()
+        if (high < 0 || low < 0) return false
+        val length = (high shl 8) or low
+        if (length < 2) return false
+        val headerSize = when {
+            marker in SOF_MARKERS -> 6
+            marker == 0xDA -> 1
+            else -> 0
+        }
+        if (length < 2 + headerSize) return false
+        val header = ByteArray(headerSize)
+        for (i in header.indices) {
+            val value = readByte()
+            if (value < 0) return false
+            header[i] = value.toByte()
+        }
+        if (marker in SOF_MARKERS) {
+            val height = ((header[1].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+            val width = ((header[3].toInt() and 0xFF) shl 8) or (header[4].toInt() and 0xFF)
+            val components = header[5].toInt() and 0xFF
+            if (width == 0 || height == 0 || components == 0 || length != 8 + 3 * components) return false
+        }
+        if (marker == 0xDA) {
+            val components = header[0].toInt() and 0xFF
+            if (components == 0 || length != 6 + 2 * components) return false
+        }
+        var remaining = length - 2 - headerSize
+        val buffer = ByteArray(4096)
+        while (remaining > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read < 0) return false
+            remaining -= read
+        }
+        return true
+    }
 }
 
 object MediaPicks {
@@ -73,8 +254,31 @@ object MediaPicks {
         MediaStore.Images.Media.MIME_TYPE,
         MediaStore.Images.Media.SIZE,
         MediaStore.Images.Media.DATE_TAKEN,
-        MediaStore.Images.Media.DATE_ADDED
+        MediaStore.Images.Media.DATE_ADDED,
+        MediaStore.MediaColumns.RELATIVE_PATH
     )
+
+    private val SAME_SHOT_SUFFIX = Regex(""" \(\d+\)$""")
+
+    /**
+     * 同拍副本键：目录、拍摄时间、去掉严格 ` (数字)` 后缀的文件名都相同才算。
+     * 缺少 DATE_TAKEN 或目录时返回 null，宁可不合并也不误伤真实连拍。
+     */
+    fun sameShotKey(pick: MediaPick): String? {
+        if (pick.dateTaken <= 0L) return null
+        val path = pick.relativePath.trim()
+        if (path.isEmpty()) return null
+        val base = pick.name.substringBeforeLast('.', pick.name)
+        val normalized = base.replace(SAME_SHOT_SUFFIX, "")
+        if (normalized.isEmpty()) return null
+        return "$path|${pick.dateTaken}|$normalized"
+    }
+
+    private fun isJpeg(mime: String, name: String): Boolean =
+        mime.equals("image/jpeg", true) ||
+            mime.equals("image/jpg", true) ||
+            name.endsWith(".jpg", true) ||
+            name.endsWith(".jpeg", true)
 
     fun latest(context: Context, screenshotsOnly: Boolean): MediaPick? {
         val selection = if (screenshotsOnly) "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?" else null
@@ -93,16 +297,24 @@ object MediaPicks {
     }
 
     /** 只返回 _id 大于水位、仍在白名单目录里的图片，按最新 _id 优先。 */
-    fun queryNew(context: Context, sinceId: Long): List<MediaPick> {
-        val projection = BASE_PROJECTION + MediaStore.MediaColumns.RELATIVE_PATH
+    fun queryNew(
+        context: Context,
+        scanAfterId: Long,
+        watermarkId: Long,
+        recentlyAddedAfterSec: Long
+    ): List<MediaPick> {
+        val projection = BASE_PROJECTION
         val selection = buildString {
             append("${MediaStore.Images.Media._ID} > ?")
+            append(" AND (${MediaStore.Images.Media._ID} > ? OR ${MediaStore.Images.Media.DATE_ADDED} >= ?)")
             append(" AND (${MediaStore.MediaColumns.IS_PENDING} = 0 OR ${MediaStore.MediaColumns.IS_PENDING} IS NULL)")
             append(" AND (${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)")
             append(" AND (${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} IS NULL OR ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} != ?)")
         }
         val args = arrayOf(
-            sinceId.toString(),
+            scanAfterId.toString(),
+            watermarkId.toString(),
+            recentlyAddedAfterSec.toString(),
             // 魅族相机把照片直接落在 DCIM/ 根目录（P2026….jpg），不是 DCIM/Camera/
             "DCIM/%",
             "%/Screenshots/%",
@@ -139,8 +351,16 @@ object MediaPicks {
     fun sha256(data: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 
+    private val prepareLock = Any()
+
     fun prepareForTransfer(context: Context, pick: MediaPick, quality: Int): MediaPick {
         if (quality <= 0) return pick
+        synchronized(prepareLock) {
+            return prepareForTransferLocked(context, pick, quality)
+        }
+    }
+
+    private fun prepareForTransferLocked(context: Context, pick: MediaPick, quality: Int): MediaPick {
         val directory = File(context.filesDir, "transcoded")
         if (!directory.exists()) directory.mkdirs()
         val output = File(directory, "${pick.id}_$quality.jpg")
@@ -200,39 +420,35 @@ object MediaPicks {
     }
 
     /**
-     * 边读边算哈希，并检查文件尾是否完整。相机写完前 openInputStream 读到的是一段
-     * 截断的 JPEG（字节数还会继续涨），这种半成品不能入队。
+     * 边读边算哈希并判断完整性。JPEG 用结构解析到主图 EOI，哈希仍覆盖整个文件
+     * （含尾随数据），保证索引里的 size/SHA 与 /content 实际字节一致。
      */
     fun digest(resolver: ContentResolver, uri: Uri, mime: String): FileDigest? {
-        val digest = MessageDigest.getInstance("SHA-256")
         val stream = try {
             resolver.openInputStream(uri)
         } catch (t: Throwable) {
             null
         } ?: return null
-        var total = 0L
-        val tail = ByteArray(TAIL_SIZE)
-        stream.use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-                if (read >= TAIL_SIZE) {
-                    System.arraycopy(buffer, read - TAIL_SIZE, tail, 0, TAIL_SIZE)
+        val digest = MessageDigest.getInstance("SHA-256")
+        return try {
+            stream.use { raw ->
+                val capture = CaptureInputStream(BufferedInputStream(raw, SNAPSHOT_BUFFER), null, digest)
+                if (isJpeg(mime, uri.lastPathSegment ?: "")) {
+                    if (!JpegMainScanner(capture).scanMain()) return null
+                    drain(capture)
                 } else {
-                    System.arraycopy(tail, read, tail, 0, TAIL_SIZE - read)
-                    System.arraycopy(buffer, 0, tail, TAIL_SIZE - read, read)
+                    drain(capture)
                 }
-                total += read
+                capture.flush()
+                val total = capture.total
+                val tail = capture.tail()
+                if (!isJpeg(mime, uri.lastPathSegment ?: "") && !looksComplete(mime, tail, total)) return null
+                if (total < 16) return null
+                FileDigest(hex(digest.digest()), total, tailSignature(tail, total))
             }
+        } catch (t: Throwable) {
+            null
         }
-        if (!looksComplete(mime, tail, total)) return null
-        return FileDigest(
-            digest.digest().joinToString("") { "%02x".format(it) },
-            total,
-            tailSignature(tail, total)
-        )
     }
 
     /**
@@ -240,39 +456,99 @@ object MediaPicks {
      * 读取失败返回 null；即使文件尚未写完也照实返回当前样本。
      */
     fun sampleInMemory(resolver: ContentResolver, uri: Uri): FileDigest? {
-        val digest = MessageDigest.getInstance("SHA-256")
         val stream = try {
             resolver.openInputStream(uri)
         } catch (t: Throwable) {
             null
         } ?: return null
-        var total = 0L
-        val tail = ByteArray(TAIL_SIZE)
-        try {
-            stream.use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    digest.update(buffer, 0, read)
-                    if (read >= TAIL_SIZE) {
-                        System.arraycopy(buffer, read - TAIL_SIZE, tail, 0, TAIL_SIZE)
-                    } else {
-                        System.arraycopy(tail, read, tail, 0, TAIL_SIZE - read)
-                        System.arraycopy(buffer, 0, tail, TAIL_SIZE - read, read)
-                    }
-                    total += read
-                }
+        val digest = MessageDigest.getInstance("SHA-256")
+        return try {
+            stream.use { raw ->
+                val capture = CaptureInputStream(BufferedInputStream(raw, SNAPSHOT_BUFFER), null, digest)
+                drain(capture)
+                capture.flush()
+                val total = capture.total
+                val tail = capture.tail()
+                FileDigest(hex(digest.digest()), total, tailSignature(tail, total))
             }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 一次读取得到不可变 app-private 快照。JPEG 只保留主图到 EOI（不含魅族追加的
+     * PNG 水印尾），非 JPEG 仍按原来的末尾签名判断完整性。
+     */
+    fun captureSnapshot(context: Context, pick: MediaPick): MediaSnapshot? {
+        val directory = File(context.filesDir, "transcoded")
+        if (!directory.exists()) directory.mkdirs()
+        val jpeg = isJpeg(pick.mime, pick.name)
+        val file = try {
+            File.createTempFile("s2b_${pick.id}_", if (jpeg) ".jpg" else ".img", directory)
         } catch (t: Throwable) {
             return null
         }
-        return FileDigest(
-            digest.digest().joinToString("") { "%02x".format(it) },
-            total,
-            tailSignature(tail, total)
-        )
+        val stream = try {
+            context.contentResolver.openInputStream(pick.uri)
+        } catch (t: Throwable) {
+            null
+        }
+        if (stream == null) {
+            file.delete()
+            return null
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val output = BufferedOutputStream(FileOutputStream(file), SNAPSHOT_BUFFER)
+        val capture = CaptureInputStream(BufferedInputStream(stream, SNAPSHOT_BUFFER), output, digest)
+        var keep = false
+        try {
+            if (jpeg) {
+                if (!JpegMainScanner(capture).scanMain()) return null
+                capture.flush()
+                output.flush()
+                val total = capture.total
+                HubLog.log(
+                    "perf stage=main_complete pick=${pick.id} ms=${SystemClock.elapsedRealtime()} bytes=$total"
+                )
+                val tail = capture.tail()
+                val sha = hex(digest.digest())
+                HubLog.log(
+                    "perf stage=snapshot pick=${pick.id} ms=${SystemClock.elapsedRealtime()} " +
+                        "bytes=$total sha256_prefix=${sha.take(12)}"
+                )
+                keep = true
+                return MediaSnapshot(Uri.fromFile(file), file, FileDigest(sha, total, tailSignature(tail, total)))
+            }
+            drain(capture)
+            capture.flush()
+            val total = capture.total
+            val tail = capture.tail()
+            if (!looksComplete(pick.mime, tail, total)) return null
+            val sha = hex(digest.digest())
+            HubLog.log(
+                "perf stage=snapshot pick=${pick.id} ms=${SystemClock.elapsedRealtime()} " +
+                    "bytes=$total sha256_prefix=${sha.take(12)}"
+            )
+            keep = true
+            return MediaSnapshot(Uri.fromFile(file), file, FileDigest(sha, total, tailSignature(tail, total)))
+        } catch (t: Throwable) {
+            return null
+        } finally {
+            runCatching { output.close() }
+            runCatching { capture.close() }
+            if (!keep) file.delete()
+        }
     }
+
+    private fun drain(input: InputStream) {
+        val buffer = ByteArray(SNAPSHOT_BUFFER)
+        while (input.read(buffer) >= 0) {
+            // 读到 EOF；CaptureInputStream 内部已同时更新 SHA 和末尾签名
+        }
+    }
+
+    private fun hex(data: ByteArray): String = data.joinToString("") { "%02x".format(it) }
 
     private fun looksComplete(mime: String, tail: ByteArray, total: Long): Boolean {
         if (total < 16) return false
@@ -399,8 +675,9 @@ object MediaPicks {
         val size = cursor.getLong(3)
         val taken = if (cursor.isNull(4)) 0L else cursor.getLong(4)
         val added = cursor.getLong(5)
+        val relativePath = cursor.getString(6) ?: ""
         val capturedAt = if (taken > 0) taken else added * 1000
         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-        return MediaPick(id, uri, name, mime, size, capturedAt)
+        return MediaPick(id, uri, name, mime, size, capturedAt, relativePath, taken)
     }
 }
