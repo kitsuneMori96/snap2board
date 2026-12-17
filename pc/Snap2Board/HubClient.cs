@@ -165,13 +165,22 @@ internal sealed class HubClient
             destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
         using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(
             System.Security.Cryptography.HashAlgorithmName.SHA256);
-        var buffer = new byte[81920];
-        int read;
-        while ((read = await source.ReadAsync(buffer, ct)) > 0)
+        const int bufferSize = 64 * 1024;
+        var pool = System.Buffers.ArrayPool<byte>.Shared;
+        var buffer = pool.Rent(bufferSize);
+        try
         {
-            hash.AppendData(buffer, 0, read);
-            await dest.WriteAsync(buffer.AsMemory(0, read), ct);
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, bufferSize), ct)) > 0)
+            {
+                hash.AppendData(buffer, 0, read);
+                await dest.WriteAsync(buffer.AsMemory(0, read), ct);
+            }
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
         }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        finally
+        {
+            pool.Return(buffer, clearArray: true);
+        }
     }
 }

@@ -21,13 +21,16 @@ import java.util.concurrent.TimeUnit
 class MediaWatcher(
     private val context: Context,
     private val prefs: Prefs,
+    private val sampleOriginals: Boolean,
     private val onPick: (MediaPick) -> Boolean
 ) {
     private val lock = Any()
     private var observer: ContentObserver? = null
     private var scheduler: ScheduledExecutorService? = null
     private var pending: ScheduledFuture<*>? = null
-    private var started = false
+    private var retryScheduled = false
+    private var scheduledTicket: Any? = null
+    @Volatile private var started = false
     private val attempts = mutableMapOf<Long, Int>()
 
     fun start() {
@@ -64,6 +67,7 @@ class MediaWatcher(
             started = false
             pending?.cancel(false)
             pending = null
+            scheduledTicket = null
             observer?.let { context.contentResolver.unregisterContentObserver(it) }
             observer = null
             scheduler?.shutdown()
@@ -75,17 +79,32 @@ class MediaWatcher(
     private fun scheduleDrain() {
         synchronized(lock) {
             if (!started) return
-            pending?.cancel(false)
-            pending = scheduler?.schedule({ drain() }, DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+            if (pending != null && !retryScheduled) return
+            scheduleLocked(DEBOUNCE_MS, retry = false)
         }
+    }
+
+    private fun scheduleLocked(delayMs: Long, retry: Boolean) {
+        val ticket = Any()
+        scheduledTicket = ticket
+        pending?.cancel(false)
+        retryScheduled = retry
+        pending = scheduler?.schedule({
+            val run = synchronized(lock) {
+                if (!started || scheduledTicket !== ticket) false else {
+                    pending = null
+                    true
+                }
+            }
+            if (run) drain()
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     /** 相机写完不一定会再发 onChange，自己排一次重试，避免新图一直卡在水位后。 */
     private fun retryLater() {
         synchronized(lock) {
             if (!started) return
-            pending?.cancel(false)
-            pending = scheduler?.schedule({ drain() }, RETRY_MS, TimeUnit.MILLISECONDS)
+            if (pending == null) scheduleLocked(RETRY_MS, retry = true)
         }
     }
 
@@ -110,11 +129,9 @@ class MediaWatcher(
                 }
                 // 首次可读时仅在内存里采一次早期原始样本摘要/末尾签名，不落盘也不上传
                 if (MediaReadDiag.shouldSampleEarly(pick.id)) {
-                    val early = try {
-                        MediaPicks.sampleInMemory(context.contentResolver, pick.uri)
-                    } catch (t: Throwable) {
-                        null
-                    }
+                    val early = if (sampleOriginals) {
+                        runCatching { MediaPicks.sampleInMemory(context.contentResolver, pick.uri) }.getOrNull()
+                    } else null
                     MediaReadDiag.recordEarlyReadable(pick, readableAt, statBytes, early)
                 }
                 // 相机建完行还在写：等大小连续 1.5s 不变再读，超时就留在水位前等下一轮
@@ -197,8 +214,7 @@ class MediaWatcher(
     }
 
     companion object {
-        // 截图落盘后尽快进队列；400ms 足够合并相机/系统的一次突发写入
-        private const val DEBOUNCE_MS = 400L
+        private const val DEBOUNCE_MS = 75L
         private const val RETRY_MS = 2000L
         private const val MAX_ATTEMPTS = 3
     }

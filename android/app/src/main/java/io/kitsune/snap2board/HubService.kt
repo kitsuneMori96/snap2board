@@ -98,27 +98,28 @@ class HubService : Service() {
 
     private fun startWatcher() {
         if (watcher == null) {
-            watcher = MediaWatcher(this, prefs) { pick -> autoCapture(pick) }
+            val sampleOriginals = filesDir.resolve("media-read-diagnostics").isFile
+            watcher = MediaWatcher(this, prefs, sampleOriginals) { pick -> autoCapture(pick, sampleOriginals) }
         }
         watcher?.start()
     }
 
     /** 返回 false 表示文件还没写完/读不完整，由 MediaWatcher 留到下一轮重试。 */
-    private fun autoCapture(pick: MediaPick): Boolean {
-        val sourceDigestStarted = SystemClock.elapsedRealtime()
-        val sourceInfo = if (prefs.jpegQuality > 0) {
-            MediaPicks.digest(contentResolver, pick.uri, pick.mime)
-        } else null
-        if (prefs.jpegQuality > 0) {
+    private fun autoCapture(pick: MediaPick, sampleOriginals: Boolean): Boolean {
+        val quality = prefs.jpegQuality
+        val sourceInfo = if (sampleOriginals && quality > 0) {
+            val sourceDigestStarted = SystemClock.elapsedRealtime()
+            val info = MediaPicks.digest(contentResolver, pick.uri, pick.mime)
             HubLog.log(
                 "diag stage=source_reference pick=${pick.id} ms=${SystemClock.elapsedRealtime() - sourceDigestStarted} " +
-                    "bytes=${sourceInfo?.size ?: -1L} sha256=${sourceInfo?.sha256?.take(12) ?: "-"} " +
-                    "tail=${sourceInfo?.tailSignature ?: "-"}"
+                    "bytes=${info?.size ?: -1L} sha256=${info?.sha256?.take(12) ?: "-"} " +
+                    "tail=${info?.tailSignature ?: "-"}"
             )
-        }
+            info
+        } else null
         val prepareStarted = SystemClock.elapsedRealtime()
         val prepared = try {
-            MediaPicks.prepareForTransfer(this, pick, prefs.jpegQuality)
+            MediaPicks.prepareForTransfer(this, pick, quality)
         } catch (t: Throwable) {
             HubLog.log("准备传输图片失败 ${pick.name}: ${t.message}")
             MediaReadDiag.onCaptureRejected(pick, "prepare_failed", pick.size)
@@ -133,7 +134,7 @@ class HubService : Service() {
             MediaReadDiag.onCaptureRejected(pick, "digest_incomplete", pick.size)
             return false
         }
-        if (prefs.jpegQuality <= 0 && info.size != pick.size) {
+        if (quality <= 0 && info.size != pick.size) {
             HubLog.log("${pick.name} 读取期间仍在增长（${pick.size}→${info.size}），稍后重试")
             MediaReadDiag.onCaptureRejected(pick, "size_changed_during_capture", pick.size, info.size)
             return false
@@ -145,9 +146,9 @@ class HubService : Service() {
             return true
         }
         val entry = store.add(prepared.copy(size = info.size), info.sha256)
-        val originalInfo = sourceInfo ?: if (prefs.jpegQuality <= 0) info else null
+        val originalInfo = sourceInfo ?: if (quality <= 0) info else null
         MediaReadDiag.onAccepted(pick, originalInfo, info)
-        HubLog.log("perf stage=prepare media=${pick.id} ms=$prepareMs quality=${prefs.jpegQuality} original_bytes=${pick.size} transfer_bytes=${info.size}")
+        HubLog.log("perf stage=prepare media=${pick.id} ms=$prepareMs quality=$quality original_bytes=${pick.size} transfer_bytes=${info.size}")
         HubLog.log("perf stage=correlate id=${entry.id} media=${pick.id}")
         HubLog.log("perf stage=digest id=${entry.id} ms=$digestMs bytes=${info.size}")
         HubLog.log("perf stage=visible id=${entry.id} seq=${entry.seq} at=${System.currentTimeMillis()} captured_at=${entry.capturedAt}")
@@ -281,7 +282,7 @@ class HubService : Service() {
                 output.flush()
                 var nextHeartbeat = SystemClock.elapsedRealtime() + SSE_HEARTBEAT_MS
                 while (running && !Thread.currentThread().isInterrupted) {
-                    val waitMs = (nextHeartbeat - SystemClock.elapsedRealtime()).coerceIn(0L, 1000L)
+                    val waitMs = (nextHeartbeat - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                     val seq = try {
                         session.poll(waitMs)
                     } catch (_: InterruptedException) {
